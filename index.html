@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Heizplan</title>
+  <meta name="description" content="Zeitpläne der Heizungsthermostate pflegen und für die KI exportieren">
+  <meta name="theme-color" content="#f7f4ef" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#16130f" media="(prefers-color-scheme: dark)">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon-192.png">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Heizplan">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="appbar">
+    <span class="brand"><span class="dot"></span>Heizplan</span>
+    <span id="save-status" class="save" aria-live="polite"></span>
+  </header>
+
+  <main id="main"></main>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+
+  <nav class="tabbar">
+    <button data-tab="raeume">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 11 12 4l9 7v9a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>
+      <span>Räume</span>
+    </button>
+    <button data-tab="export">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0-12-4 4m4-4 4 4M5 14v5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-5"/></svg>
+      <span>KI-Export</span>
+    </button>
+    <button data-tab="einstellungen">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h10m4 0h2M4 17h4m4 0h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>
+      <span>Einstellungen</span>
+    </button>
+  </nav>
+
+  <script src="vendor/js-yaml.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

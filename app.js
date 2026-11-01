@@ -1,0 +1,1136 @@
+'use strict';
+
+/* ============================================================
+   Heizplan – Zeitpläne für smarte Heizkörperthermostate
+   Daten liegen ausschließlich lokal (localStorage) auf dem Gerät.
+   ============================================================ */
+
+const STORAGE_KEY = 'heizplan.state.v1';
+const UNDO_KEY = 'heizplan.undo.v1';
+const HINT_KEY = 'heizplan.hint.dismissed';
+
+const DAYS = ['mo', 'di', 'mi', 'do', 'fr', 'sa', 'so'];
+const DAY_SHORT = { mo: 'Mo', di: 'Di', mi: 'Mi', do: 'Do', fr: 'Fr', sa: 'Sa', so: 'So' };
+const DAY_LONG = { mo: 'Montag', di: 'Dienstag', mi: 'Mittwoch', do: 'Donnerstag', fr: 'Freitag', sa: 'Samstag', so: 'Sonntag' };
+// Pflegemodus pro Raum: welche Tage gemeinsam bearbeitet werden
+const MODES = {
+  woche: { label: 'Mo–So', groups: [DAYS] },
+  we: { label: 'Mo–Fr, Sa, So', groups: [DAYS.slice(0, 5), ['sa'], ['so']] },
+  einzeln: { label: 'Einzeln', groups: DAYS.map((d) => [d]) },
+};
+const MODE_ORDER = ['woche', 'we', 'einzeln'];
+const ROOM_PRESETS = ['Wohnzimmer', 'Schlafzimmer', 'Büro', 'Bad', 'Klo'];
+const T_MIN = 5;
+const T_MAX = 30;
+
+const DEFAULT_PROMPT = `Du bist Experte für Heizungssteuerung und Energiesparen. Unten stehen die Zeitpläne meiner smarten Heizkörperthermostate im {FORMAT}-Format.
+
+So ist das Format zu lesen:
+- Pro Raum gibt es Wochentage bzw. Tagesgruppen (z. B. „Mo-Fr“ oder „Sa,So“).
+- Darunter stehen Schaltpunkte „Uhrzeit: Zieltemperatur in °C“.
+- Jede Temperatur gilt ab ihrer Uhrzeit bis zum nächsten Schaltpunkt, auch über Mitternacht hinweg.
+- Unter „haushalt“ und „notiz“ stehen Infos zu meinem Alltag und den Räumen.
+
+Bitte optimiere die Zeitpläne so, dass ich möglichst viel Heizenergie spare, ohne dass es ungemütlich wird. Achte dabei auf:
+- übliche Richtwerte je Raumart (z. B. Wohnräume um 20 °C, Schlafzimmer kühler, Bad zur Nutzungszeit wärmer)
+- Aufheizzeit: Räume brauchen Vorlauf, Schaltpunkte also rechtzeitig vor der Nutzung setzen
+- Absenkungen nicht zu tief (Richtwert nicht unter 16 °C), damit Wände nicht auskühlen und kein Schimmel entsteht
+- meine Notizen zum Haushalt und zu den Räumen
+- falls angegeben: das Thermostat-Modell
+
+Wenn dir wichtige Infos fehlen (z. B. wann jemand zu Hause ist), stell mir zuerst kurze Rückfragen.
+
+Erkläre mir zuerst kurz und verständlich, was du änderst und warum. Gib danach den kompletten optimierten Plan in genau demselben {FORMAT}-Format und mit denselben Raumnamen in einem einzigen Codeblock aus, damit ich ihn wieder in meine App importieren kann.`;
+
+/* ---------- Helfer ---------- */
+
+const pad = (n) => String(n).padStart(2, '0');
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const isTime = (t) => typeof t === 'string' && /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
+const toMin = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + m; };
+const byTime = (a, b) => toMin(a.t) - toMin(b.t);
+const todayIdx = () => (new Date().getDay() + 6) % 7;
+const nowMin = () => { const d = new Date(); return d.getHours() * 60 + d.getMinutes(); };
+const fmtNum = (c) => c.toLocaleString('de-DE', { maximumFractionDigits: 1 });
+const fmtTemp = (c) => (c == null ? '–' : fmtNum(c) + ' °C');
+
+function normTime(v) {
+  if (typeof v === 'number' && Number.isInteger(v) && v >= 0 && v < 24) return pad(v) + ':00';
+  const m = String(v ?? '').trim().match(/^(\d{1,2})(?:[:.](\d{2}))?(?:\s*uhr)?$/i);
+  if (!m) return null;
+  const h = +m[1], mi = +(m[2] || 0);
+  if (h > 23 || mi > 59) return null;
+  return pad(h) + ':' + pad(mi);
+}
+
+function parseTemp(v) {
+  if (typeof v === 'number' && isFinite(v)) return Math.round(v * 2) / 2;
+  const s = String(v ?? '').trim().toLowerCase();
+  if (/^(aus|off|frostschutz)$/.test(s)) return T_MIN;
+  const n = parseFloat(s.replace(',', '.'));
+  return isFinite(n) ? Math.round(n * 2) / 2 : null;
+}
+
+/* ---------- Zustand ---------- */
+
+function defaultDay() { return [{ t: '06:00', c: 21 }, { t: '22:00', c: 17 }]; }
+
+function makeRoom(name) {
+  const zeitplan = {};
+  DAYS.forEach((d) => (zeitplan[d] = defaultDay()));
+  return { id: uid(), name, notiz: '', modus: 'we', zeitplan };
+}
+
+function groupLabel(days, long = false) {
+  if (days.length === 7) return long ? 'Jeden Tag (Mo–So)' : 'Mo–So';
+  const names = long ? DAY_LONG : DAY_SHORT;
+  if (days.length === 1) return names[days[0]];
+  return `${names[days[0]]}${long ? ' – ' : '–'}${names[days.at(-1)]}`;
+}
+
+const sortedPts = (pts) => [...pts].sort(byTime);
+
+// Passt der Zeitplan zum Modus? (alle Tage einer Gruppe gleich)
+function fitsMode(zeitplan, mode) {
+  return MODES[mode].groups.every((g) => g.every((d) => sameDay(sortedPts(zeitplan[d]), sortedPts(zeitplan[g[0]]))));
+}
+
+// Bevorzugten Modus behalten, wenn er passt – sonst den gröbsten passenden wählen
+function fitMode(zeitplan, preferred) {
+  if (MODES[preferred] && fitsMode(zeitplan, preferred)) return preferred;
+  return MODE_ORDER.find((m) => fitsMode(zeitplan, m));
+}
+
+function emptyState() {
+  return {
+    version: 1,
+    haushalt: { thermostat: '', notiz: '' },
+    raeume: [],
+    prompt: null,
+    exportFormat: 'yaml',
+    mitPrompt: true,
+    updatedAt: null,
+  };
+}
+
+function normalizeRooms(list) {
+  if (!Array.isArray(list)) return [];
+  return list.filter((r) => r && typeof r === 'object').map((r) => {
+    const zeitplan = {};
+    DAYS.forEach((d) => {
+      const pts = Array.isArray(r.zeitplan?.[d]) ? r.zeitplan[d] : [];
+      zeitplan[d] = pts.filter((p) => p && isTime(p.t) && isFinite(p.c)).map((p) => ({ t: p.t, c: +p.c }));
+    });
+    return { id: r.id || uid(), name: String(r.name || 'Raum'), notiz: String(r.notiz || ''), modus: fitMode(zeitplan, r.modus), zeitplan };
+  });
+}
+
+function normalizeState(s) {
+  const base = emptyState();
+  if (!s || typeof s !== 'object') return base;
+  return {
+    ...base,
+    haushalt: { thermostat: String(s.haushalt?.thermostat ?? ''), notiz: String(s.haushalt?.notiz ?? '') },
+    raeume: normalizeRooms(s.raeume),
+    prompt: typeof s.prompt === 'string' ? s.prompt : null,
+    exportFormat: s.exportFormat === 'json' ? 'json' : 'yaml',
+    mitPrompt: s.mitPrompt !== false,
+    updatedAt: s.updatedAt || null,
+  };
+}
+
+function load() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? normalizeState(JSON.parse(raw)) : emptyState();
+  } catch (e) {
+    console.error('Laden fehlgeschlagen', e);
+    return emptyState();
+  }
+}
+
+let state = load();
+
+const ui = {
+  view: 'raeume',
+  draft: null,      // Arbeitskopie des geöffneten Raums – erst „Speichern“ übernimmt sie
+  draftOrig: null,  // Stand beim Öffnen/letzten Speichern (zum Erkennen von Änderungen)
+  draftNew: false,  // neuer Raum, noch nie gespeichert
+  sDraft: null,     // Arbeitskopie der Einstellungen (Haushalt, Prompt)
+  sOrig: null,
+  day: todayIdx(),
+  copyOpen: false,
+  copyTargets: new Set(),
+  importText: '',
+  importPreview: null,
+  importError: null,
+};
+
+/* ---------- Speichern ---------- */
+
+let saveTimer = null;
+let persistAsked = false;
+
+function commit() {
+  state.updatedAt = new Date().toISOString();
+  setSaveStatus('pending');
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(flush, 250);
+}
+
+function flush() {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  try {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    setSaveStatus('saved');
+    requestPersist();
+  } catch (e) {
+    console.error('Speichern fehlgeschlagen', e);
+    setSaveStatus('error');
+  }
+}
+
+async function requestPersist() {
+  if (persistAsked || !navigator.storage?.persist) return;
+  persistAsked = true;
+  try {
+    if (!(await navigator.storage.persisted())) await navigator.storage.persist();
+  } catch { /* egal */ }
+}
+
+function setSaveStatus(kind) {
+  const el = document.getElementById('save-status');
+  el.classList.toggle('error', kind === 'error');
+  if (kind === 'pending') el.textContent = 'Speichert …';
+  else if (kind === 'error') el.textContent = 'Speichern fehlgeschlagen!';
+  else if (state.updatedAt) {
+    const d = new Date(state.updatedAt);
+    el.textContent = '✓ Gespeichert ' + d.toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+  } else el.textContent = '';
+}
+
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && saveTimer) flush(); });
+window.addEventListener('pagehide', () => { if (saveTimer) flush(); });
+
+/* ---------- Temperaturbalken ---------- */
+
+function tempColor(c) {
+  if (c == null) return 'var(--line)';
+  // kalt (blau) → kühl (hellblau) → behaglich (sand) → warm (orange)
+  const stops = [[14, [110, 170, 235]], [18, [180, 218, 245]], [20, [250, 210, 125]], [23, [240, 115, 62]]];
+  const x = clamp(c, stops[0][0], stops.at(-1)[0]);
+  let i = 0;
+  while (i < stops.length - 2 && x > stops[i + 1][0]) i++;
+  const [t0, a] = stops[i], [t1, b] = stops[i + 1];
+  const f = (x - t0) / (t1 - t0);
+  return `rgb(${a.map((v, k) => Math.round(v + (b[k] - v) * f)).join(' ')})`;
+}
+
+function carryIn(room, dayIndex) {
+  for (let k = 1; k <= 7; k++) {
+    const pts = room.zeitplan[DAYS[(dayIndex - k + 7) % 7]];
+    if (pts.length) return [...pts].sort(byTime).at(-1).c;
+  }
+  return null;
+}
+
+function segments(room, dayIndex) {
+  const pts = [...room.zeitplan[DAYS[dayIndex]]].sort(byTime);
+  const segs = [];
+  let cur = 0;
+  let temp = carryIn(room, dayIndex);
+  for (const p of pts) {
+    const m = toMin(p.t);
+    if (m > cur) segs.push({ from: cur, to: m, c: temp });
+    cur = m;
+    temp = p.c;
+  }
+  if (cur < 1440) segs.push({ from: cur, to: 1440, c: temp });
+  return segs;
+}
+
+function tempAt(room, dayIndex, minute) {
+  return segments(room, dayIndex).find((s) => minute >= s.from && minute < s.to)?.c ?? null;
+}
+
+function barHTML(room, dayIndex, nowPct) {
+  const spans = segments(room, dayIndex).map((s) => {
+    const w = (s.to - s.from) / 14.4;
+    const label = w > 11 && s.c != null ? `<em>${fmtNum(s.c)}°</em>` : '';
+    return `<span style="width:${w}%;background:${tempColor(s.c)}">${label}</span>`;
+  }).join('');
+  const now = nowPct != null ? `<i class="now" style="left:${nowPct}%"></i>` : '';
+  return `<div class="bar">${spans}${now}</div>`;
+}
+
+function weekHTML(room, activeGroup, interactive = true) {
+  const groups = interactive ? MODES[room.modus].groups : DAYS.map((d) => [d]);
+  const rows = groups.map((g, i) => {
+    const tag = interactive ? 'button' : 'div';
+    const attrs = interactive ? ` data-action="pick-day" data-day="${i}"` : '';
+    return `<${tag} class="week-row ${interactive && i === activeGroup ? 'active' : ''}"${attrs}><span>${groupLabel(g)}</span>${barHTML(room, DAYS.indexOf(g[0]))}</${tag}>`;
+  }).join('');
+  const ticks = `<div class="ticks"><span></span><div>${[0, 6, 12, 18, 24].map((h) => `<i style="left:${(h / 24) * 100}%">${h}</i>`).join('')}</div></div>`;
+  return rows + ticks;
+}
+
+/* ---------- Export ---------- */
+
+function sameDay(a, b) {
+  return a.length === b.length && a.every((p, i) => p.t === b[i].t && p.c === b[i].c);
+}
+
+function groupDays(zeitplan) {
+  const groups = [];
+  DAYS.forEach((d) => {
+    const pts = [...zeitplan[d]].sort(byTime);
+    const g = groups.find((x) => sameDay(x.pts, pts));
+    if (g) g.days.push(d); else groups.push({ days: [d], pts });
+  });
+  return groups;
+}
+
+function dayKey(days) {
+  const idx = days.map((d) => DAYS.indexOf(d));
+  const parts = [];
+  let start = idx[0], prev = idx[0];
+  for (let k = 1; k <= idx.length; k++) {
+    const cur = idx[k];
+    if (cur === prev + 1) { prev = cur; continue; }
+    const a = DAY_SHORT[DAYS[start]], b = DAY_SHORT[DAYS[prev]];
+    parts.push(start === prev ? a : prev - start === 1 ? `${a},${b}` : `${a}-${b}`);
+    start = prev = cur;
+  }
+  return parts.join(',');
+}
+
+function exportObject() {
+  const h = state.haushalt;
+  const haushalt = {};
+  if (h.thermostat.trim()) haushalt.thermostat = h.thermostat.trim();
+  if (h.notiz.trim()) haushalt.notizen = h.notiz.trim();
+
+  const obj = {};
+  if (Object.keys(haushalt).length) obj.haushalt = haushalt;
+  obj.raeume = state.raeume.map((r) => {
+    const o = { name: r.name };
+    if (r.notiz.trim()) o.notiz = r.notiz.trim();
+    o.zeitplan = {};
+    groupDays(r.zeitplan).forEach((g) => {
+      const m = {};
+      g.pts.forEach((p) => (m[p.t] = p.c));
+      o.zeitplan[dayKey(g.days)] = m;
+    });
+    return o;
+  });
+  return obj;
+}
+
+function buildData(fmt) {
+  const obj = exportObject();
+  return fmt === 'json'
+    ? JSON.stringify(obj, null, 2)
+    : jsyaml.dump(obj, { lineWidth: -1, noRefs: true, quotingType: '"' }).trimEnd();
+}
+
+function currentPrompt() { return state.prompt ?? DEFAULT_PROMPT; }
+
+function buildExportText() {
+  const fmt = state.exportFormat;
+  const data = buildData(fmt);
+  if (!state.mitPrompt) return data;
+  const prompt = currentPrompt().replaceAll('{FORMAT}', fmt.toUpperCase()).trim();
+  return `${prompt}\n\n\`\`\`${fmt}\n${data}\n\`\`\``;
+}
+
+/* ---------- Import (Antwort der KI) ---------- */
+
+function parseDayKey(key) {
+  const s = String(key).toLowerCase()
+    .replace(/\s+/g, '')
+    .replace(/[–—]/g, '-')
+    .replace(/bis/g, '-')
+    .replace(/und|&|\+|\/|;/g, ',');
+  if (['täglich', 'taeglich', 'alle', 'alletage', 'jedertag', 'immer'].includes(s)) return [...DAYS];
+  if (['werktags', 'wochentags', 'arbeitstage'].includes(s)) return DAYS.slice(0, 5);
+  if (['wochenende'].includes(s)) return ['sa', 'so'];
+
+  const idxOf = (x) => (x ? DAYS.indexOf(x.slice(0, 2)) : -1);
+  const out = new Set();
+  for (const part of s.split(',').filter(Boolean)) {
+    const [a, b] = part.split('-');
+    const ia = idxOf(a);
+    const ib = b !== undefined ? idxOf(b) : ia;
+    if (ia < 0 || ib < 0) return [];
+    for (let i = ia; ; i = (i + 1) % 7) { out.add(DAYS[i]); if (i === ib) break; }
+  }
+  return DAYS.filter((d) => out.has(d));
+}
+
+function parsePoints(val, label, warnings) {
+  const raw = [];
+  if (Array.isArray(val)) {
+    val.forEach((it) => {
+      if (typeof it === 'string') {
+        const m = it.match(/(\d{1,2}[:.]\d{2})\D+?(\d{1,2}(?:[.,]\d)?)/);
+        raw.push(m ? [m[1], m[2]] : [it, null]);
+      } else if (it && typeof it === 'object') {
+        const t = it.zeit ?? it.uhrzeit ?? it.time ?? it.t;
+        const c = it.temp ?? it.temperatur ?? it.temperature ?? it.c;
+        if (t != null) raw.push([t, c]); else Object.entries(it).forEach((e) => raw.push(e));
+      }
+    });
+  } else if (val && typeof val === 'object') {
+    Object.entries(val).forEach((e) => raw.push(e));
+  } else if (val != null) {
+    warnings.push(`${label}: Schaltpunkte nicht lesbar.`);
+    return [];
+  }
+
+  const pts = [];
+  for (const [t, c] of raw) {
+    const tt = normTime(t);
+    const cc = parseTemp(c);
+    if (!tt || cc == null) { warnings.push(`${label}: „${t}: ${c}“ übersprungen.`); continue; }
+    if (cc < T_MIN || cc > T_MAX) warnings.push(`${label}: ${fmtTemp(cc)} wirkt ungewöhnlich.`);
+    pts.push({ t: tt, c: cc });
+  }
+  pts.sort(byTime);
+  return pts.filter((p, i, a) => i === a.length - 1 || a[i + 1].t !== p.t);
+}
+
+function convertRooms(list) {
+  const warnings = [];
+  const rooms = [];
+  list.forEach((r, idx) => {
+    if (!r || typeof r !== 'object') { warnings.push(`Eintrag ${idx + 1} ist kein Raum – übersprungen.`); return; }
+    const name = String(r.name ?? r.raum ?? `Raum ${idx + 1}`).trim();
+    const zeitplan = {};
+    DAYS.forEach((d) => (zeitplan[d] = null));
+    const zp = r.zeitplan ?? r.schedule ?? {};
+    if (typeof zp !== 'object' || Array.isArray(zp)) {
+      warnings.push(`${name}: Zeitplan nicht lesbar.`);
+    } else {
+      for (const [key, val] of Object.entries(zp)) {
+        const days = parseDayKey(key);
+        if (!days.length) { warnings.push(`${name}: „${key}“ ist kein erkannter Wochentag.`); continue; }
+        const pts = parsePoints(val, `${name} (${key})`, warnings);
+        days.forEach((d) => { zeitplan[d] = pts.map((p) => ({ ...p })); });
+      }
+    }
+    const missing = DAYS.filter((d) => !zeitplan[d]);
+    if (missing.length && missing.length < 7) {
+      warnings.push(`${name}: keine Angaben für ${missing.map((d) => DAY_SHORT[d]).join(', ')} – bleibt wie bisher.`);
+    }
+    if (missing.length === 7) { warnings.push(`${name}: kein Zeitplan gefunden – übersprungen.`); return; }
+    rooms.push({ name, notiz: r.notiz != null ? String(r.notiz) : null, zeitplan });
+  });
+  return { rooms, warnings };
+}
+
+function parseImport(text) {
+  const blocks = [];
+  const re = /```[^\n]*\n([\s\S]*?)```/g;
+  let m;
+  while ((m = re.exec(text))) blocks.push(m[1]);
+  if (!blocks.length) blocks.push(text);
+
+  let result = null;
+  let lastErr = 'Kein Plan gefunden. Ist der Codeblock mit „raeume“ vollständig eingefügt?';
+  for (const block of blocks) {
+    let data;
+    try { data = JSON.parse(block); } catch {
+      try { data = jsyaml.load(block); } catch (e) { lastErr = 'Text konnte nicht gelesen werden: ' + (e.reason || e.message); continue; }
+    }
+    if (!data || typeof data !== 'object') continue;
+    const list = Array.isArray(data) ? data : (data.raeume ?? data['räume'] ?? data.rooms);
+    if (!Array.isArray(list)) continue;
+    const converted = convertRooms(list);
+    if (converted.rooms.length) result = converted; // letzter gültiger Block gewinnt
+  }
+  if (!result) throw new Error(lastErr);
+  return result;
+}
+
+function mergeImported(imported) {
+  // Räume werden über den Namen zugeordnet. Räume, die nicht in der Antwort vorkommen, bleiben unverändert.
+  const next = state.raeume.map((r) => ({ ...r, zeitplan: { ...r.zeitplan } }));
+  const status = [];
+  for (const ir of imported.rooms) {
+    const existing = next.find((r) => r.name.trim().toLowerCase() === ir.name.toLowerCase());
+    const zeitplan = {};
+    DAYS.forEach((d) => (zeitplan[d] = ir.zeitplan[d] ?? existing?.zeitplan[d] ?? []));
+    if (existing) {
+      const changed = DAYS.some((d) => !sameDay([...existing.zeitplan[d]].sort(byTime), zeitplan[d]));
+      existing.zeitplan = zeitplan;
+      existing.modus = fitMode(zeitplan, existing.modus);
+      if (ir.notiz != null && ir.notiz.trim()) existing.notiz = ir.notiz.trim();
+      status.push({ room: existing, kind: changed ? 'chg' : 'same' });
+    } else {
+      const room = { id: uid(), name: ir.name, notiz: ir.notiz?.trim() || '', modus: fitMode(zeitplan), zeitplan };
+      next.push(room);
+      status.push({ room, kind: 'new' });
+    }
+  }
+  const untouched = next.filter((r) => !status.some((s) => s.room === r));
+  return { rooms: next, status, untouched };
+}
+
+/* ---------- Ansichten ---------- */
+
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const canShare = () => typeof navigator.share === 'function';
+const room = () => ui.draft;
+const cloneRoom = (r) => JSON.parse(JSON.stringify(r));
+const snapRoom = (r) => JSON.stringify([r.name, r.notiz, r.modus, DAYS.map((d) => sortedPts(r.zeitplan[d]))]);
+const snapSettings = (d) => JSON.stringify([d.haushalt.thermostat, d.haushalt.notiz, d.prompt]);
+const roomDirty = () => !!ui.draft && (ui.draftNew || snapRoom(ui.draft) !== ui.draftOrig);
+const settingsDirty = () => !!ui.sDraft && snapSettings(ui.sDraft) !== ui.sOrig;
+const isDirty = () => (ui.view === 'raum' ? roomDirty() : ui.view === 'einstellungen' ? settingsDirty() : false);
+
+function openSettingsDraft() {
+  ui.sDraft = { haushalt: { ...state.haushalt }, prompt: state.prompt };
+  ui.sOrig = snapSettings(ui.sDraft);
+}
+
+function saveBarHTML(text, discardAction, saveAction) {
+  return `<div class="savebar-space"></div>
+    <div class="savebar" id="savebar" ${isDirty() ? '' : 'hidden'}>
+      <div><span class="small">${text}</span>
+        <button class="btn ghost" data-action="${discardAction}">Verwerfen</button>
+        <button class="btn primary" data-action="${saveAction}">Speichern</button></div>
+    </div>`;
+}
+
+function updateSaveBar() {
+  const el = document.getElementById('savebar');
+  if (el) el.hidden = !isDirty();
+  document.body.classList.toggle('has-savebar', isDirty());
+}
+
+// Vor dem Verlassen von Raum bzw. Einstellungen nachfragen, falls etwas nicht gespeichert ist
+function confirmLeave() {
+  if (!isDirty()) return true;
+  if (ui.view === 'einstellungen') return confirm('Änderungen an den Einstellungen wurden nicht gespeichert. Verwerfen?');
+  return confirm(ui.draftNew
+    ? `Der neue Raum „${ui.draft.name}“ wurde noch nicht gespeichert. Verwerfen?`
+    : `Änderungen an „${ui.draft.name}“ wurden nicht gespeichert. Verwerfen?`);
+}
+const groupsOf = (r) => MODES[r.modus].groups;
+const groupIndexOf = (r, day) => groupsOf(r).findIndex((g) => g.includes(day));
+const curGroup = () => groupsOf(room())[ui.day];
+const curPts = () => room().zeitplan[curGroup()[0]];
+
+// Schaltpunkte des ersten Tags der Gruppe auf die übrigen Tage der Gruppe übertragen
+function syncGroup() {
+  const r = room();
+  const [first, ...rest] = curGroup();
+  rest.forEach((d) => { r.zeitplan[d] = r.zeitplan[first].map((p) => ({ ...p })); });
+}
+
+function installHint() {
+  let dismissed = false;
+  try { dismissed = localStorage.getItem(HINT_KEY) === '1'; } catch { /* egal */ }
+  if (isStandalone() || dismissed) return '';
+  return `<div class="hint">
+    <p><strong>Tipp:</strong> Auf dem iPhone über <em>Teilen → Zum Home-Bildschirm</em>, auf Android über <em>⋮ → App installieren</em> wird daraus eine App.</p>
+    <p>Wichtig beim iPhone: Die App auf dem Home-Bildschirm hat einen eigenen Speicher. Trag die Daten am besten erst dort ein.</p>
+    <button data-action="dismiss-hint">Verstanden</button>
+  </div>`;
+}
+
+function viewRooms() {
+  if (!state.raeume.length) {
+    return installHint() + `<div class="empty">
+      <h2>Noch keine Räume</h2>
+      <p class="muted">Leg für jedes Thermostat einen Raum an und trag dort denselben Zeitplan ein wie am Thermostat.</p>
+      <div class="chips">${ROOM_PRESETS.map((n) => `<button class="chip" data-action="add-room" data-name="${esc(n)}">+ ${esc(n)}</button>`).join('')}</div>
+      <button class="btn primary" data-action="add-room">Eigenen Raum anlegen</button>
+    </div>`;
+  }
+  const d = todayIdx();
+  const m = nowMin();
+  const cards = state.raeume.map((r) => `
+    <button class="card" data-action="open-room" data-id="${r.id}">
+      <div class="room-head"><strong>${esc(r.name)}</strong><span class="muted small">jetzt ${fmtTemp(tempAt(r, d, m))}</span></div>
+      ${barHTML(r, d, m / 14.4)}
+      ${r.notiz ? `<p class="muted small clamp">${esc(r.notiz)}</p>` : ''}
+    </button>`).join('');
+  return installHint() + `<h1 class="title">Räume</h1>
+    <p class="muted small">Heute, ${DAY_LONG[DAYS[d]]}</p>
+    <div class="list">${cards}</div>
+    <button class="btn block" data-action="add-room">+ Raum hinzufügen</button>`;
+}
+
+function copyPanel(r) {
+  const quick = [['Mo–Fr', DAYS.slice(0, 5)], ['Sa + So', ['sa', 'so']], ['Alle', DAYS]];
+  const groups = groupsOf(r);
+  return `<div class="card">
+    <p class="small" style="margin-top:0">Schaltpunkte von <strong>${groupLabel(groups[ui.day], true)}</strong> übernehmen für:</p>
+    <div class="chips">${groups.map((g, i) => i === ui.day ? '' : `
+      <label class="chip check"><input type="checkbox" value="${i}" data-field="copy-target" ${ui.copyTargets.has(i) ? 'checked' : ''}>${groupLabel(g)}</label>`).join('')}
+    </div>
+    ${r.modus === 'einzeln' ? `<div class="chips">${quick.map(([label, days]) => `<button class="chip" data-action="copy-quick" data-days="${days.join(',')}">${label}</button>`).join('')}</div>` : ''}
+    <div class="row"><button class="btn primary" data-action="do-copy">Übernehmen</button><button class="btn ghost" data-action="toggle-copy">Abbrechen</button></div>
+  </div>`;
+}
+
+function viewRoom() {
+  const r = room();
+  if (!r) { ui.view = 'raeume'; return viewRooms(); }
+  const groups = groupsOf(r);
+  if (!(ui.day >= 0 && ui.day < groups.length)) ui.day = 0;
+  const g = groups[ui.day];
+  r.zeitplan[g[0]].sort(byTime);
+  const pts = r.zeitplan[g[0]];
+  const dup = new Set(pts.map((p) => p.t).filter((t, i, a) => a.indexOf(t) !== i));
+
+  const rows = pts.length ? pts.map((p, i) => `
+    <div class="point ${dup.has(p.t) ? 'dup' : ''}">
+      <input type="time" step="900" value="${p.t}" data-field="pt-time" data-i="${i}" aria-label="Uhrzeit">
+      <div class="stepper">
+        <button data-action="temp" data-i="${i}" data-delta="-0.5" aria-label="kälter">−</button>
+        <output>${fmtTemp(p.c)}</output>
+        <button data-action="temp" data-i="${i}" data-delta="0.5" aria-label="wärmer">+</button>
+      </div>
+      <button class="icon" data-action="del-pt" data-i="${i}" aria-label="Schaltpunkt löschen">×</button>
+    </div>`).join('')
+    : `<p class="muted small">Kein Schaltpunkt – es gilt durchgehend die letzte Temperatur vom Vortag.</p>`;
+
+  return `
+    <button class="link" data-action="back">‹ Alle Räume</button>
+    <label class="field"><span>Name</span><input data-field="room-name" value="${esc(r.name)}" autocomplete="off"></label>
+    <label class="field"><span>Notiz für die KI <em class="muted">(optional)</em></span>
+      <textarea data-field="room-notiz" rows="2" placeholder="z. B. nur abends genutzt, Nordseite, Fenster oft gekippt">${esc(r.notiz)}</textarea></label>
+
+    <h2 class="sub">Woche</h2>
+    <div class="seg small">${MODE_ORDER.map((m) => `<button class="${r.modus === m ? 'active' : ''}" data-action="mode" data-mode="${m}">${MODES[m].label}</button>`).join('')}</div>
+    <div class="week ${r.modus !== 'einzeln' ? 'wide' : ''}" id="week">${weekHTML(r, ui.day)}</div>
+
+    <h2 class="sub">${groupLabel(g, true)}</h2>
+    <p class="muted small">Jede Temperatur gilt ab ihrer Uhrzeit bis zum nächsten Schaltpunkt.</p>
+    <div class="points">${rows}</div>
+    ${dup.size ? `<p class="warn">Eine Uhrzeit kommt doppelt vor.</p>` : ''}
+    <div class="row">
+      <button class="btn" data-action="add-pt">+ Schaltpunkt</button>
+      ${groups.length > 1 ? `<button class="btn" data-action="toggle-copy">${groupLabel(g)} kopieren …</button>` : ''}
+    </div>
+    ${ui.copyOpen && groups.length > 1 ? copyPanel(r) : ''}
+    ${ui.draftNew ? '' : '<div class="row" style="margin-top:28px"><button class="btn ghost danger" data-action="del-room">Raum löschen</button></div>'}
+    ${saveBarHTML(ui.draftNew ? 'Neuer Raum – noch nicht gespeichert' : 'Ungespeicherte Änderungen', 'discard', 'save-room')}`;
+}
+
+function previewHTML() {
+  const p = ui.importPreview;
+  const label = { new: ['neu', 'new'], chg: ['geändert', 'chg'], same: ['unverändert', ''] };
+  const cards = p.status.map((s) => `
+    <div class="card preview">
+      <div class="room-head"><strong>${esc(s.room.name)}</strong><span class="badge ${label[s.kind][1]}">${label[s.kind][0]}</span></div>
+      <div class="week">${weekHTML(s.room, -1, false)}</div>
+    </div>`).join('');
+  const untouched = p.untouched.length
+    ? `<p class="muted small">Nicht in der Antwort, bleibt wie es ist: ${p.untouched.map((r) => esc(r.name)).join(', ')}</p>` : '';
+  const warnings = p.warnings.length
+    ? `<div class="warn"><strong>Hinweise</strong><ul>${p.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : '';
+  return `<h2 class="sub">Vorschau</h2>${warnings}${cards}${untouched}
+    <div class="row"><button class="btn primary" data-action="apply-import">Übernehmen</button><button class="btn ghost" data-action="cancel-import">Verwerfen</button></div>`;
+}
+
+function hasUndo() { try { return !!localStorage.getItem(UNDO_KEY); } catch { return false; } }
+
+function viewExport() {
+  if (!state.raeume.length) {
+    return `<h1 class="title">KI-Export</h1><p class="muted">Leg zuerst mindestens einen Raum an.</p>
+      <button class="btn primary" data-action="go" data-view="raeume">Zu den Räumen</button>`;
+  }
+  const fmt = state.exportFormat;
+  return `<h1 class="title">KI-Export</h1>
+    <div class="seg">
+      <button class="${fmt === 'yaml' ? 'active' : ''}" data-action="format" data-format="yaml">YAML</button>
+      <button class="${fmt === 'json' ? 'active' : ''}" data-action="format" data-format="json">JSON</button>
+    </div>
+    <p class="muted small">Das sind zwei Schreibweisen für dieselben Daten, damit die KI den Plan sicher lesen kann.
+      <strong>YAML</strong> ist kürzer und für Menschen leichter lesbar (empfohlen).
+      <strong>JSON</strong> ist strenger aufgebaut, mit Klammern und Anführungszeichen. Nimm es, falls eine KI mit YAML Probleme hat.
+      Den Inhalt musst du nicht verstehen, einfach kopieren und einfügen.</p>
+    <label class="toggle">Basis-Prompt mitschicken <input type="checkbox" data-field="mit-prompt" ${state.mitPrompt ? 'checked' : ''}></label>
+    <textarea class="code" readonly rows="14" id="export-text">${esc(buildExportText())}</textarea>
+    <div class="row">
+      <button class="btn primary" data-action="copy">Kopieren</button>
+      ${canShare() ? '<button class="btn" data-action="share">Teilen …</button>' : ''}
+    </div>
+    <p class="muted small">Einfach in ChatGPT, Claude &amp; Co. einfügen. Den Prompt kannst du unter Einstellungen anpassen.</p>
+
+    <h2 class="sub">Antwort der KI übernehmen</h2>
+    <p class="muted small">Füg die komplette Antwort ein – der Codeblock wird automatisch gefunden. Räume werden über den Namen zugeordnet.</p>
+    <textarea class="code" data-field="import-text" rows="6" placeholder="Antwort hier einfügen …">${esc(ui.importText)}</textarea>
+    <div class="row">
+      ${navigator.clipboard?.readText ? '<button class="btn" data-action="paste">Aus Zwischenablage</button>' : ''}
+      <button class="btn primary" data-action="parse-import">Prüfen</button>
+    </div>
+    ${ui.importError ? `<p class="warn">${esc(ui.importError)}</p>` : ''}
+    ${ui.importPreview ? previewHTML() : ''}
+    ${hasUndo() ? '<div class="row"><button class="btn ghost" data-action="undo-import">Letzten Import rückgängig machen</button></div>' : ''}`;
+}
+
+function viewSettings() {
+  if (!ui.sDraft) openSettingsDraft();
+  const h = ui.sDraft.haushalt;
+  const prompt = ui.sDraft.prompt ?? DEFAULT_PROMPT;
+  const last = state.updatedAt ? new Date(state.updatedAt).toLocaleString('de-DE') : '–';
+  return `<h1 class="title">Einstellungen</h1>
+    <section class="card">
+      <h2 class="sub">Haushalt <span class="small" style="text-transform:none;letter-spacing:0">(geht mit in den Export)</span></h2>
+      <label class="field"><span>Thermostat-Modell</span>
+        <input data-field="h-thermostat" value="${esc(h.thermostat)}" placeholder="z. B. tado X, FRITZ!DECT 302, Homematic IP" autocomplete="off"></label>
+      <label class="field"><span>Über den Haushalt</span>
+        <textarea data-field="h-notiz" rows="4" placeholder="z. B. 2 Personen, Mo–Fr 7:30–17:00 außer Haus, Altbau, Gasheizung, friere schnell">${esc(h.notiz)}</textarea></label>
+    </section>
+
+    <section class="card">
+      <h2 class="sub">Basis-Prompt</h2>
+      <p class="muted small">„{FORMAT}“ wird automatisch durch YAML bzw. JSON ersetzt.</p>
+      <label class="field"><textarea data-field="prompt" rows="12">${esc(prompt)}</textarea></label>
+      ${ui.sDraft.prompt != null ? '<button class="btn ghost" data-action="reset-prompt">Standard wiederherstellen</button>' : ''}
+    </section>
+
+    <section class="card">
+      <h2 class="sub">Sicherung</h2>
+      <p class="muted small">Gespeicherte Daten liegen nur auf diesem Gerät – nirgendwo sonst. Für Handywechsel oder falls die App gelöscht wird: ab und zu eine Sicherung ablegen.</p>
+      <div class="row">
+        <button class="btn" data-action="backup">Sicherung speichern</button>
+        <label class="btn">Sicherung laden<input type="file" accept="application/json,.json" data-field="restore" hidden></label>
+      </div>
+      <p class="muted small" id="persist-status"></p>
+    </section>
+
+    <section class="card">
+      <h2 class="sub">Zurücksetzen</h2>
+      <button class="btn danger" data-action="reset-all">Alle Daten löschen</button>
+    </section>
+    <p class="muted small center">Zuletzt gespeichert: ${last}</p>
+    ${saveBarHTML('Ungespeicherte Änderungen', 'discard-settings', 'save-settings')}`;
+}
+
+/* ---------- Render ---------- */
+
+function render() {
+  const main = document.getElementById('main');
+  const views = { raeume: viewRooms, raum: viewRoom, export: viewExport, einstellungen: viewSettings };
+  main.innerHTML = (views[ui.view] || viewRooms)();
+  const tab = ui.view === 'raum' ? 'raeume' : ui.view;
+  document.querySelectorAll('.tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  if (ui.view === 'einstellungen') showPersistStatus();
+  updateSaveBar();
+}
+
+function updateWeek() {
+  const el = document.getElementById('week');
+  const r = room();
+  if (el && r) el.innerHTML = weekHTML(r, ui.day);
+}
+
+async function showPersistStatus() {
+  const el = document.getElementById('persist-status');
+  if (!el || !navigator.storage?.persisted) return;
+  try {
+    const p = await navigator.storage.persisted();
+    el.textContent = p
+      ? 'Der Browser hat dauerhaften Speicher bestätigt.'
+      : 'Dauerhafter Speicher nicht ausdrücklich bestätigt – als Home-Bildschirm-App ist das in der Regel trotzdem sicher.';
+  } catch { /* egal */ }
+}
+
+let toastTimer = null;
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.cssText = 'position:fixed;opacity:0;top:0';
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch { /* egal */ }
+    ta.remove();
+    return ok;
+  }
+}
+
+/* ---------- Aktionen ---------- */
+
+function setView(v) {
+  if (v === 'einstellungen' && ui.view !== 'einstellungen') openSettingsDraft();
+  if (v !== 'einstellungen') ui.sDraft = null;
+  ui.view = v;
+  render();
+  window.scrollTo(0, 0);
+}
+
+function openRoom(r, isNew = false) {
+  ui.draft = cloneRoom(r);
+  ui.draftOrig = snapRoom(r);
+  ui.draftNew = isNew;
+  ui.day = Math.max(0, groupIndexOf(room(), DAYS[todayIdx()]));
+  ui.copyOpen = false;
+  ui.view = 'raum';
+  history.pushState({ v: 'raum' }, '');
+  render();
+  window.scrollTo(0, 0);
+}
+
+window.addEventListener('popstate', () => {
+  if (ui.view !== 'raum') return;
+  if (!confirmLeave()) { history.pushState({ v: 'raum' }, ''); return; }
+  ui.draft = null;
+  ui.view = 'raeume';
+  render();
+});
+
+const actions = {
+  'go': (el) => setView(el.dataset.view),
+
+  'dismiss-hint': () => { try { localStorage.setItem(HINT_KEY, '1'); } catch { /* egal */ } render(); },
+
+  'add-room': (el) => {
+    openRoom(makeRoom(el.dataset.name || 'Neuer Raum'), true);
+    if (!el.dataset.name) {
+      const input = document.querySelector('[data-field="room-name"]');
+      input?.focus();
+      input?.select();
+    }
+  },
+
+  'open-room': (el) => {
+    const r = state.raeume.find((x) => x.id === el.dataset.id);
+    if (r) openRoom(r);
+  },
+
+  'back': () => {
+    if (!confirmLeave()) return;
+    ui.draft = null;
+    if (history.state?.v === 'raum') history.back();
+    else setView('raeume');
+  },
+
+  'save-room': () => {
+    const d = ui.draft;
+    d.name = d.name.trim() || 'Raum';
+    DAYS.forEach((day) => d.zeitplan[day].sort(byTime));
+    const copy = cloneRoom(d);
+    const i = state.raeume.findIndex((x) => x.id === d.id);
+    if (i >= 0) state.raeume[i] = copy; else state.raeume.push(copy);
+    ui.draftNew = false;
+    ui.draftOrig = snapRoom(d);
+    commit();
+    render();
+    toast('Gespeichert');
+  },
+
+  'discard': () => {
+    if (!confirm(ui.draftNew ? 'Neuen Raum verwerfen?' : 'Alle Änderungen seit dem letzten Speichern verwerfen?')) return;
+    if (ui.draftNew) { ui.draftNew = false; ui.draftOrig = snapRoom(ui.draft); actions.back(); return; }
+    const saved = state.raeume.find((x) => x.id === ui.draft.id);
+    ui.draft = cloneRoom(saved);
+    ui.day = Math.min(ui.day, groupsOf(ui.draft).length - 1);
+    ui.copyOpen = false;
+    render();
+  },
+
+  'pick-day': (el) => {
+    ui.day = +el.dataset.day;
+    ui.copyOpen = false;
+    render();
+  },
+
+  'mode': (el) => {
+    const r = room();
+    const next = el.dataset.mode;
+    if (!MODES[next] || r.modus === next) return;
+    const keep = curGroup()[0];
+    const src = (g) => (g.includes(keep) ? keep : g[0]);
+    const groups = MODES[next].groups;
+    const conflicts = groups.filter((g) => g.some((d) => !sameDay(sortedPts(r.zeitplan[d]), sortedPts(r.zeitplan[src(g)]))));
+    if (conflicts.length) {
+      const msg = conflicts.map((g) => `${groupLabel(g)}: Plan von ${DAY_LONG[src(g)]} wird übernommen`).join('\n');
+      if (!confirm(`Die Tage haben unterschiedliche Zeitpläne.\n${msg}\n\nFortfahren?`)) return;
+    }
+    groups.forEach((g) => g.forEach((d) => { if (d !== src(g)) r.zeitplan[d] = r.zeitplan[src(g)].map((p) => ({ ...p })); }));
+    r.modus = next;
+    ui.day = Math.max(0, groupIndexOf(r, keep));
+    ui.copyOpen = false;
+    render();
+  },
+
+  'temp': (el) => {
+    const p = curPts()[+el.dataset.i];
+    p.c = clamp(Math.round((p.c + +el.dataset.delta) * 2) / 2, T_MIN, T_MAX);
+    syncGroup();
+    render();
+  },
+
+  'add-pt': () => {
+    const pts = curPts().sort(byTime);
+    const last = pts.at(-1);
+    const t = last ? pad(Math.min(23, Math.floor(toMin(last.t) / 60) + 2)) + ':00' : '12:00';
+    pts.push({ t: pts.some((p) => p.t === t) ? '23:45' : t, c: last ? last.c : 20 });
+    syncGroup();
+    render();
+  },
+
+  'del-pt': (el) => {
+    curPts().splice(+el.dataset.i, 1);
+    syncGroup();
+    render();
+  },
+
+  'toggle-copy': () => {
+    ui.copyOpen = !ui.copyOpen;
+    ui.copyTargets = new Set();
+    render();
+  },
+
+  'copy-quick': (el) => {
+    ui.copyTargets = new Set(el.dataset.days.split(',').map((d) => DAYS.indexOf(d)).filter((i) => i !== ui.day));
+    render();
+  },
+
+  'do-copy': () => {
+    const r = room();
+    const src = curPts();
+    const groups = groupsOf(r);
+    if (!ui.copyTargets.size) { toast('Bitte mindestens einen Tag wählen'); return; }
+    ui.copyTargets.forEach((i) => groups[i].forEach((d) => { r.zeitplan[d] = src.map((p) => ({ ...p })); }));
+    const labels = [...ui.copyTargets].sort((a, b) => a - b).map((i) => groupLabel(groups[i]));
+    toast(`Übernommen für ${labels.join(', ')}`);
+    ui.copyOpen = false;
+    ui.copyTargets = new Set();
+    render();
+  },
+
+  'del-room': () => {
+    const r = room();
+    if (!confirm(`„${r.name}“ wirklich löschen?`)) return;
+    if (!ui.draftNew) {
+      state.raeume = state.raeume.filter((x) => x.id !== r.id);
+      commit();
+    }
+    ui.draft = null;
+    actions.back();
+  },
+
+  'format': (el) => {
+    state.exportFormat = el.dataset.format;
+    commit();
+    render();
+  },
+
+  'copy': async () => {
+    toast((await copyText(buildExportText())) ? 'In die Zwischenablage kopiert' : 'Kopieren hat nicht geklappt – bitte manuell markieren');
+  },
+
+  'share': async () => {
+    try { await navigator.share({ title: 'Heizplan', text: buildExportText() }); }
+    catch (e) { if (e.name !== 'AbortError') toast('Teilen hat nicht geklappt'); }
+  },
+
+  'paste': async () => {
+    try {
+      ui.importText = await navigator.clipboard.readText();
+      ui.importPreview = null;
+      ui.importError = null;
+      render();
+    } catch { toast('Kein Zugriff – bitte manuell einfügen'); }
+  },
+
+  'parse-import': () => {
+    ui.importPreview = null;
+    ui.importError = null;
+    if (!ui.importText.trim()) { ui.importError = 'Bitte zuerst die Antwort einfügen.'; render(); return; }
+    try {
+      const parsed = parseImport(ui.importText);
+      ui.importPreview = { ...mergeImported(parsed), warnings: parsed.warnings };
+    } catch (e) {
+      ui.importError = e.message;
+    }
+    render();
+  },
+
+  'apply-import': () => {
+    try { localStorage.setItem(UNDO_KEY, JSON.stringify(state.raeume)); } catch { /* egal */ }
+    state.raeume = ui.importPreview.rooms;
+    ui.importPreview = null;
+    ui.importText = '';
+    commit();
+    render();
+    toast('Neuer Plan übernommen');
+  },
+
+  'cancel-import': () => { ui.importPreview = null; render(); },
+
+  'undo-import': () => {
+    if (!confirm('Zum Stand vor dem letzten Import zurückkehren?')) return;
+    try {
+      state.raeume = normalizeRooms(JSON.parse(localStorage.getItem(UNDO_KEY)));
+      localStorage.removeItem(UNDO_KEY);
+    } catch { toast('Rückgängig nicht möglich'); return; }
+    commit();
+    render();
+    toast('Import rückgängig gemacht');
+  },
+
+  'reset-prompt': () => { ui.sDraft.prompt = null; render(); },
+
+  'save-settings': () => {
+    state.haushalt = { ...ui.sDraft.haushalt };
+    state.prompt = ui.sDraft.prompt;
+    ui.sOrig = snapSettings(ui.sDraft);
+    commit();
+    render();
+    toast('Einstellungen gespeichert');
+  },
+
+  'discard-settings': () => {
+    if (!confirm('Alle Änderungen an den Einstellungen verwerfen?')) return;
+    openSettingsDraft();
+    render();
+  },
+
+  'backup': async () => {
+    flush();
+    const name = `heizplan-sicherung-${new Date().toISOString().slice(0, 10)}.json`;
+    const blob = new Blob([JSON.stringify({ app: 'heizplan', ...state }, null, 2)], { type: 'application/json' });
+    const file = new File([blob], name, { type: 'application/json' });
+    if (matchMedia('(pointer: coarse)').matches && navigator.canShare?.({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: 'Heizplan-Sicherung' }); return; }
+      catch (e) { if (e.name === 'AbortError') return; }
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  },
+
+  'reset-all': () => {
+    if (!confirm('Wirklich alle Räume und Einstellungen löschen?')) return;
+    if (!confirm('Sicher? Das lässt sich nicht rückgängig machen.')) return;
+    state = emptyState();
+    try { localStorage.removeItem(UNDO_KEY); } catch { /* egal */ }
+    flush();
+    setView('raeume');
+  },
+};
+
+document.addEventListener('click', (e) => {
+  const tab = e.target.closest('[data-tab]');
+  if (tab) {
+    const t = tab.dataset.tab;
+    if (t === ui.view || (ui.view === 'raum' && t === 'raeume')) return;
+    if (!confirmLeave()) return;
+    ui.draft = null;
+    setView(tab.dataset.tab);
+    return;
+  }
+  const el = e.target.closest('[data-action]');
+  if (el && actions[el.dataset.action]) actions[el.dataset.action](el, e);
+});
+
+async function onField(e) {
+  const el = e.target;
+  const f = el.dataset?.field;
+  if (!f) return;
+  const isChange = e.type === 'change';
+  const r = room();
+
+  switch (f) {
+    case 'room-name': r.name = el.value; updateSaveBar(); break;
+    case 'room-notiz': r.notiz = el.value; updateSaveBar(); break;
+    case 'pt-time': {
+      if (!isTime(el.value)) return;
+      curPts()[+el.dataset.i].t = el.value;
+      syncGroup();
+      updateWeek();
+      updateSaveBar();
+      break;
+    }
+    case 'copy-target':
+      if (!isChange) return;
+      el.checked ? ui.copyTargets.add(+el.value) : ui.copyTargets.delete(+el.value);
+      break;
+    case 'mit-prompt':
+      if (!isChange) return;
+      state.mitPrompt = el.checked;
+      commit();
+      document.getElementById('export-text').value = buildExportText();
+      break;
+    case 'import-text': ui.importText = el.value; break;
+    case 'h-thermostat': ui.sDraft.haushalt.thermostat = el.value; updateSaveBar(); break;
+    case 'h-notiz': ui.sDraft.haushalt.notiz = el.value; updateSaveBar(); break;
+    case 'prompt': {
+      const v = el.value;
+      ui.sDraft.prompt = v.trim() === DEFAULT_PROMPT.trim() || !v.trim() ? null : v;
+      updateSaveBar();
+      break;
+    }
+    case 'restore': {
+      if (!isChange || !el.files?.[0]) return;
+      try {
+        const data = JSON.parse(await el.files[0].text());
+        if (!data || !Array.isArray(data.raeume)) throw new Error();
+        const when = data.updatedAt ? new Date(data.updatedAt).toLocaleString('de-DE') : 'unbekannt';
+        if (!confirm(`Sicherung vom ${when} mit ${data.raeume.length} Räumen laden?\nDie aktuellen Daten werden ersetzt.`)) return;
+        state = normalizeState(data);
+        flush();
+        setView('raeume');
+        toast('Sicherung geladen');
+      } catch {
+        toast('Das ist keine gültige Heizplan-Sicherung');
+      } finally {
+        el.value = '';
+      }
+      break;
+    }
+  }
+}
+document.addEventListener('input', onField);
+document.addEventListener('change', onField);
+
+// Beim Verlassen einer Uhrzeit neu sortieren (nicht währenddessen, damit der Picker nicht zuklappt)
+document.addEventListener('focusout', (e) => {
+  if (e.target.dataset?.field !== 'pt-time') return;
+  setTimeout(() => {
+    if (ui.view !== 'raum' || document.activeElement?.dataset?.field === 'pt-time') return;
+    const pts = room() && curPts();
+    if (pts && pts.some((p, i) => i && toMin(pts[i - 1].t) > toMin(p.t))) render();
+  }, 300);
+});
+
+// „jetzt“-Markierung in der Raumliste aktuell halten
+setInterval(() => { if (ui.view === 'raeume' && document.visibilityState === 'visible') render(); }, 60_000);
+
+/* ---------- Start ---------- */
+
+setSaveStatus('saved');
+render();
+
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  navigator.serviceWorker.register('./sw.js').catch((e) => console.warn('Service Worker nicht registriert', e));
+}
