@@ -9,6 +9,9 @@
   --danger: #c23b2a;
   --warn-bg: #fff3df;
   --warn-ink: #8a4b00;
+  --good: #1d7a3e;
+  --good-bg: #e4f4e9;
+  --good-line: #b9e2c6;
   --radius: 14px;
   --tab-h: 64px;
   color-scheme: light;
@@ -25,6 +28,9 @@
     --danger: #ff6b57;
     --warn-bg: #3a2a12;
     --warn-ink: #ffcf8a;
+    --good: #7fdc9b;
+    --good-bg: #15301f;
+    --good-line: #24502f;
     color-scheme: dark;
   }
 }
@@ -92,7 +98,26 @@ main { max-width: 640px; margin: 0 auto; padding: 16px; }
   display: inline-flex; align-items: center; gap: 6px; cursor: pointer; font-weight: 550;
 }
 .chip.check input { position: absolute; opacity: 0; pointer-events: none; }
-.chip.check:has(input:checked) { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+.chip.check:has(input:checked), .chip.active { background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+
+/* Kennzahlen */
+.kpis { display: grid; grid-template-columns: repeat(3, 1fr); align-items: stretch; gap: 8px; margin: 4px 0 6px; }
+.kpi {
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 12px 10px; display: flex; flex-direction: column; gap: 2px; min-width: 0;
+}
+.kpi strong { font-size: 22px; line-height: 1.15; font-variant-numeric: tabular-nums; white-space: nowrap; letter-spacing: -.01em; }
+.kpi span { font-size: 12px; color: var(--muted); font-weight: 600; line-height: 1.25; }
+.kpi.wide { grid-column: span 2; }
+button.kpi { font: inherit; color: inherit; text-align: left; cursor: pointer; }
+button.kpi:active { transform: scale(.99); }
+.kpi.good { background: var(--good-bg); border-color: var(--good-line); }
+.kpi.good strong, .kpi.good b { color: var(--good); }
+.kpi-main { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.kpi-main b { font-size: 15px; font-weight: 700; white-space: nowrap; }
+.kpi .kpi-link { font-size: 11px; font-weight: 600; color: var(--good); opacity: .85; margin-top: 2px; }
+#kosten { scroll-margin-top: 72px; }
+.kpi-note { font-size: 12px; margin: 0 0 16px; }
 
 /* Cards */
 .card {
@@ -131,6 +156,17 @@ button.card:active { transform: scale(.99); }
 .ticks i { position: absolute; transform: translateX(-50%); font-style: normal; font-size: 11px; color: var(--muted); }
 .ticks i:first-child { transform: none; }
 .ticks i:last-child { transform: translateX(-100%); }
+
+/* Thermostate */
+.thermos { display: flex; flex-direction: column; gap: 8px; }
+.thermo-row { display: flex; align-items: center; gap: 6px; }
+.thermo-row input {
+  flex: 1; min-width: 0; min-height: 44px; border: 1px solid var(--line); border-radius: 12px;
+  padding: 0 12px; background: var(--card); font-weight: 600;
+}
+.thermo-info { margin: -6px 0 8px; }
+.thermo-line { display: flex; justify-content: space-between; gap: 12px; margin: 8px 0 4px; font-weight: 600; }
+.thermo-label { margin: 8px 0 4px; font-weight: 600; color: var(--muted); }
 
 /* Switch points */
 .points { display: flex; flex-direction: column; gap: 8px; }

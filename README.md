@@ -6,7 +6,8 @@ KI kann wieder eingefügt und übernommen werden.
 
 ## Funktionen
 
-- Räume mit Wochenplan (Schaltpunkte „ab Uhrzeit → Temperatur“), Tage kopieren
+- Räume mit einem oder mehreren Thermostaten – wahlweise alle gleich eingestellt oder jedes mit eigenem Plan
+- Wochenplan je Thermostat (Schaltpunkte „ab Uhrzeit → Temperatur“), Tage kopieren
 - Pro Raum wählbar, wie gepflegt wird: **Mo–So** (ein Plan für alle Tage), **Mo–Fr, Sa, So** oder **Einzeln** (jeder Tag separat)
 - Änderungen an einem Raum und in den Einstellungen werden erst mit **Speichern** übernommen; beim Verlassen mit ungespeicherten Änderungen kommt eine Rückfrage
 - Speichern auf dem Gerät (localStorage), offline nutzbar
@@ -53,8 +54,25 @@ raeume:
       Sa,So:
         "08:00": 21
         "23:00": 17
+  - name: Bad                 # mehrere Thermostate, alle gleich eingestellt
+    thermostate: [Fenster, Tür]
+    zeitplan:
+      Mo-So:
+        "06:00": 22
+        "21:00": 18
+  - name: Büro                # mehrere Thermostate, einzeln eingestellt
+    thermostate:
+      - name: Schreibtisch
+        zeitplan:
+          Mo-Fr: { "07:30": 21, "17:00": 17 }
+          Sa,So: { "00:00": 17 }
+      - name: Fenster
+        zeitplan:
+          Mo-So: { "00:00": 17 }
 ```
+
+Ein Raum mit nur einem Thermostat hat den `zeitplan` direkt am Raum (wie oben beim Wohnzimmer).
 
 Beim Import werden auch Varianten verstanden: `Montag`, `werktags`, `Wochenende`,
 `täglich`, Listen wie `- "06:00 21"` oder `- {zeit: "06:00", temp: 21}`.
-Räume werden über den Namen zugeordnet; Räume, die in der Antwort fehlen, bleiben unverändert.
+Räume und Thermostate werden über den Namen zugeordnet; was in der Antwort fehlt, bleibt unverändert.

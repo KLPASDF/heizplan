@@ -27,6 +27,7 @@ const DEFAULT_PROMPT = `Du bist Experte für Heizungssteuerung und Energiesparen
 
 So ist das Format zu lesen:
 - Pro Raum gibt es Wochentage bzw. Tagesgruppen (z. B. „Mo-Fr“ oder „Sa,So“).
+- Hat ein Raum mehrere Thermostate, stehen sie unter „thermostate“. Steht dort nur eine Liste mit Namen und darunter ein gemeinsamer „zeitplan“, sind alle Thermostate des Raums gleich eingestellt. Hat jedes Thermostat einen eigenen „zeitplan“, sind sie einzeln eingestellt.
 - Darunter stehen Schaltpunkte „Uhrzeit: Zieltemperatur in °C“.
 - Jede Temperatur gilt ab ihrer Uhrzeit bis zum nächsten Schaltpunkt, auch über Mitternacht hinweg.
 - Unter „haushalt“ und „notiz“ stehen Infos zu meinem Alltag und den Räumen.
@@ -40,7 +41,7 @@ Bitte optimiere die Zeitpläne so, dass ich möglichst viel Heizenergie spare, o
 
 Wenn dir wichtige Infos fehlen (z. B. wann jemand zu Hause ist), stell mir zuerst kurze Rückfragen.
 
-Erkläre mir zuerst kurz und verständlich, was du änderst und warum. Gib danach den kompletten optimierten Plan in genau demselben {FORMAT}-Format und mit denselben Raumnamen in einem einzigen Codeblock aus, damit ich ihn wieder in meine App importieren kann.`;
+Erkläre mir zuerst kurz und verständlich, was du änderst und warum. Gib danach den kompletten optimierten Plan in genau demselben {FORMAT}-Format und mit denselben Raum- und Thermostatnamen in einem einzigen Codeblock aus, damit ich ihn wieder in meine App importieren kann.`;
 
 /* ---------- Helfer ---------- */
 
@@ -77,10 +78,27 @@ function parseTemp(v) {
 
 function defaultDay() { return [{ t: '06:00', c: 21 }, { t: '22:00', c: 17 }]; }
 
-function makeRoom(name) {
+function makeThermo(name, src) {
   const zeitplan = {};
-  DAYS.forEach((d) => (zeitplan[d] = defaultDay()));
-  return { id: uid(), name, notiz: '', modus: 'we', zeitplan };
+  DAYS.forEach((d) => (zeitplan[d] = src ? src.zeitplan[d].map((p) => ({ ...p })) : defaultDay()));
+  return { id: uid(), name, modus: src ? src.modus : 'we', zeitplan };
+}
+
+// Raum → mehrere Thermostate. „gemeinsam“: alle Thermostate haben denselben Plan (bearbeitet wird der erste).
+function makeRoom(name) {
+  return { id: uid(), name, notiz: '', gemeinsam: true, thermostate: [makeThermo('Thermostat 1')] };
+}
+
+// Die unterschiedlichen Zeitpläne eines Raums (bei „gemeinsam“ nur einer)
+const plansOf = (r) => (r.gemeinsam ? [r.thermostate[0]] : r.thermostate);
+
+function samePlan(a, b) {
+  return a.modus === b.modus && DAYS.every((d) => sameDay(sortedPts(a.zeitplan[d]), sortedPts(b.zeitplan[d])));
+}
+
+function copyPlan(src, dst) {
+  dst.modus = src.modus;
+  DAYS.forEach((d) => { dst.zeitplan[d] = src.zeitplan[d].map((p) => ({ ...p })); });
 }
 
 function groupLabel(days, long = false) {
@@ -106,7 +124,7 @@ function fitMode(zeitplan, preferred) {
 function emptyState() {
   return {
     version: 1,
-    haushalt: { thermostat: '', notiz: '' },
+    haushalt: { thermostat: '', notiz: '', gaspreis: '', verbrauch: '' },
     raeume: [],
     prompt: null,
     exportFormat: 'yaml',
@@ -115,15 +133,24 @@ function emptyState() {
   };
 }
 
+function normalizeThermo(t, fallbackName) {
+  const zeitplan = {};
+  DAYS.forEach((d) => {
+    const pts = Array.isArray(t?.zeitplan?.[d]) ? t.zeitplan[d] : [];
+    zeitplan[d] = pts.filter((p) => p && isTime(p.t) && isFinite(p.c)).map((p) => ({ t: p.t, c: +p.c }));
+  });
+  return { id: t?.id || uid(), name: String(t?.name || fallbackName), modus: fitMode(zeitplan, t?.modus), zeitplan };
+}
+
 function normalizeRooms(list) {
   if (!Array.isArray(list)) return [];
   return list.filter((r) => r && typeof r === 'object').map((r) => {
-    const zeitplan = {};
-    DAYS.forEach((d) => {
-      const pts = Array.isArray(r.zeitplan?.[d]) ? r.zeitplan[d] : [];
-      zeitplan[d] = pts.filter((p) => p && isTime(p.t) && isFinite(p.c)).map((p) => ({ t: p.t, c: +p.c }));
-    });
-    return { id: r.id || uid(), name: String(r.name || 'Raum'), notiz: String(r.notiz || ''), modus: fitMode(zeitplan, r.modus), zeitplan };
+    // ältere Daten: Zeitplan direkt am Raum → ein Thermostat
+    const src = Array.isArray(r.thermostate) && r.thermostate.length
+      ? r.thermostate : [{ name: 'Thermostat 1', modus: r.modus, zeitplan: r.zeitplan }];
+    const thermostate = src.map((t, i) => normalizeThermo(t, `Thermostat ${i + 1}`));
+    const gemeinsam = r.gemeinsam !== false && thermostate.every((t) => samePlan(t, thermostate[0]));
+    return { id: r.id || uid(), name: String(r.name || 'Raum'), notiz: String(r.notiz || ''), gemeinsam, thermostate };
   });
 }
 
@@ -132,7 +159,12 @@ function normalizeState(s) {
   if (!s || typeof s !== 'object') return base;
   return {
     ...base,
-    haushalt: { thermostat: String(s.haushalt?.thermostat ?? ''), notiz: String(s.haushalt?.notiz ?? '') },
+    haushalt: {
+      thermostat: String(s.haushalt?.thermostat ?? ''),
+      notiz: String(s.haushalt?.notiz ?? ''),
+      gaspreis: String(s.haushalt?.gaspreis ?? ''),
+      verbrauch: String(s.haushalt?.verbrauch ?? ''),
+    },
     raeume: normalizeRooms(s.raeume),
     prompt: typeof s.prompt === 'string' ? s.prompt : null,
     exportFormat: s.exportFormat === 'json' ? 'json' : 'yaml',
@@ -161,6 +193,7 @@ const ui = {
   sDraft: null,     // Arbeitskopie der Einstellungen (Haushalt, Prompt)
   sOrig: null,
   day: todayIdx(),
+  thermo: 0,        // gewähltes Thermostat (wenn einzeln eingestellt)
   copyOpen: false,
   copyTargets: new Set(),
   importText: '',
@@ -266,15 +299,74 @@ function barHTML(room, dayIndex, nowPct) {
   return `<div class="bar">${spans}${now}</div>`;
 }
 
-function weekHTML(room, activeGroup, interactive = true) {
-  const groups = interactive ? MODES[room.modus].groups : DAYS.map((d) => [d]);
+function weekHTML(plan, activeGroup, interactive = true) {
+  const groups = interactive ? MODES[plan.modus].groups : DAYS.map((d) => [d]);
   const rows = groups.map((g, i) => {
     const tag = interactive ? 'button' : 'div';
     const attrs = interactive ? ` data-action="pick-day" data-day="${i}"` : '';
-    return `<${tag} class="week-row ${interactive && i === activeGroup ? 'active' : ''}"${attrs}><span>${groupLabel(g)}</span>${barHTML(room, DAYS.indexOf(g[0]))}</${tag}>`;
+    return `<${tag} class="week-row ${interactive && i === activeGroup ? 'active' : ''}"${attrs}><span>${groupLabel(g)}</span>${barHTML(plan, DAYS.indexOf(g[0]))}</${tag}>`;
   }).join('');
   const ticks = `<div class="ticks"><span></span><div>${[0, 6, 12, 18, 24].map((h) => `<i style="left:${(h / 24) * 100}%">${h}</i>`).join('')}</div></div>`;
   return rows + ticks;
+}
+
+/* ---------- Kennzahlen ---------- */
+
+const T_AUSSEN = 5; // angenommene mittlere Außentemperatur in der Heizsaison
+const GASPREIS_STANDARD = 12;      // ct/kWh – Ø Haushaltspreis 2026 laut BDEW (≈ 11,9 ct)
+const VERBRAUCH_STANDARD = 12000;  // kWh/Jahr – typischer Gasverbrauch fürs Heizen einer Wohnung
+
+const numOr = (v, fallback) => { const n = parseFloat(String(v ?? '').replace(',', '.')); return isFinite(n) && n > 0 ? n : fallback; };
+const gaspreis = () => numOr(state.haushalt.gaspreis, GASPREIS_STANDARD);
+const verbrauch = () => numOr(state.haushalt.verbrauch, VERBRAUCH_STANDARD);
+const fmtEuro = (v) => v.toLocaleString('de-DE', { maximumFractionDigits: 0 }) + ' €';
+
+// Wochenwerte eines Plans: Wärmeverlust ~ (innen − außen) × Zeit
+function planStats(r) {
+  const all = DAYS.flatMap((d) => r.zeitplan[d]);
+  if (!all.length) return null;
+  const tMax = Math.max(...all.map((p) => p.c));
+  let min = 0, sumC = 0, lowered = 0, heat = 0;
+  for (let i = 0; i < 7; i++) {
+    for (const s of segments(r, i)) {
+      if (s.c == null) continue;
+      const dt = s.to - s.from;
+      min += dt;
+      sumC += s.c * dt;
+      if (s.c < tMax) lowered += dt;
+      heat += Math.max(0, s.c - T_AUSSEN) * dt;
+    }
+  }
+  if (!min) return null;
+  return { avg: sumC / min, loweredPerDay: lowered / 60 / 7, heat, ref: Math.max(0, tMax - T_AUSSEN) * min };
+}
+
+// Raum = Mittel seiner Thermostat-Pläne, damit jeder Raum gleich viel zählt
+function roomStats(r) {
+  const st = plansOf(r).map(planStats).filter(Boolean);
+  if (!st.length) return null;
+  const mean = (k) => st.reduce((a, s) => a + s[k], 0) / st.length;
+  return { avg: mean('avg'), loweredPerDay: mean('loweredPerDay'), heat: mean('heat'), ref: mean('ref') };
+}
+
+function kpiHTML() {
+  const stats = state.raeume.map(roomStats).filter(Boolean);
+  if (!stats.length) return '';
+  const ref = stats.reduce((a, s) => a + s.ref, 0);
+  const saved = ref > 0 ? Math.max(0, 1 - stats.reduce((a, s) => a + s.heat, 0) / ref) : 0;
+  const avg = stats.reduce((a, s) => a + s.avg, 0) / stats.length;
+  // Der Jahresverbrauch ist der Verbrauch MIT Plan; ohne Absenkung wäre er verbrauch / (1 − gespart)
+  const savedKwh = saved < 1 ? verbrauch() * saved / (1 - saved) : 0;
+  const euro = savedKwh * gaspreis() / 100;
+  return `<div class="kpis">
+      <button class="kpi good wide" data-action="go-kosten" aria-label="Gaspreis und Verbrauch in den Einstellungen ändern">
+        <span class="kpi-main"><strong>${Math.round(saved * 100)} %</strong><b>≈ ${fmtEuro(euro)} / Jahr</b></span>
+        <span>Energie gespart</span>
+        <span class="kpi-link">${fmtNum(gaspreis())} ct/kWh · ${verbrauch().toLocaleString('de-DE')} kWh/Jahr ›</span>
+      </button>
+      <div class="kpi"><strong>${fmtNum(Math.round(avg * 10) / 10)} °C</strong><span>Ø Temperatur</span></div>
+    </div>
+    <p class="muted kpi-note">Schätzung, verglichen mit Dauerheizen auf der wärmsten Temperatur jedes Raums, bei ${T_AUSSEN} °C draußen.</p>`;
 }
 
 /* ---------- Export ---------- */
@@ -315,15 +407,27 @@ function exportObject() {
 
   const obj = {};
   if (Object.keys(haushalt).length) obj.haushalt = haushalt;
+  const planExport = (t) => {
+    const zp = {};
+    groupDays(t.zeitplan).forEach((g) => {
+      const m = {};
+      g.pts.forEach((p) => (m[p.t] = p.c));
+      zp[dayKey(g.days)] = m;
+    });
+    return zp;
+  };
   obj.raeume = state.raeume.map((r) => {
     const o = { name: r.name };
     if (r.notiz.trim()) o.notiz = r.notiz.trim();
-    o.zeitplan = {};
-    groupDays(r.zeitplan).forEach((g) => {
-      const m = {};
-      g.pts.forEach((p) => (m[p.t] = p.c));
-      o.zeitplan[dayKey(g.days)] = m;
-    });
+    const ts = r.thermostate;
+    if (ts.length === 1) {
+      o.zeitplan = planExport(ts[0]);
+    } else if (r.gemeinsam) {
+      o.thermostate = ts.map((t) => t.name);
+      o.zeitplan = planExport(ts[0]);
+    } else {
+      o.thermostate = ts.map((t) => ({ name: t.name, zeitplan: planExport(t) }));
+    }
     return o;
   });
   return obj;
@@ -402,31 +506,51 @@ function parsePoints(val, label, warnings) {
   return pts.filter((p, i, a) => i === a.length - 1 || a[i + 1].t !== p.t);
 }
 
+// Liefert {mo: [...] | null, …} oder null, wenn gar nichts lesbar war
+function parseZeitplan(zp, label, warnings) {
+  const zeitplan = {};
+  DAYS.forEach((d) => (zeitplan[d] = null));
+  if (!zp || typeof zp !== 'object' || Array.isArray(zp)) {
+    warnings.push(`${label}: Zeitplan nicht lesbar.`);
+    return null;
+  }
+  for (const [key, val] of Object.entries(zp)) {
+    const days = parseDayKey(key);
+    if (!days.length) { warnings.push(`${label}: „${key}“ ist kein erkannter Wochentag.`); continue; }
+    const pts = parsePoints(val, `${label} (${key})`, warnings);
+    days.forEach((d) => { zeitplan[d] = pts.map((p) => ({ ...p })); });
+  }
+  const missing = DAYS.filter((d) => !zeitplan[d]);
+  if (missing.length === 7) { warnings.push(`${label}: kein Zeitplan gefunden – übersprungen.`); return null; }
+  if (missing.length) warnings.push(`${label}: keine Angaben für ${missing.map((d) => DAY_SHORT[d]).join(', ')} – bleibt wie bisher.`);
+  return zeitplan;
+}
+
 function convertRooms(list) {
   const warnings = [];
   const rooms = [];
   list.forEach((r, idx) => {
     if (!r || typeof r !== 'object') { warnings.push(`Eintrag ${idx + 1} ist kein Raum – übersprungen.`); return; }
     const name = String(r.name ?? r.raum ?? `Raum ${idx + 1}`).trim();
-    const zeitplan = {};
-    DAYS.forEach((d) => (zeitplan[d] = null));
-    const zp = r.zeitplan ?? r.schedule ?? {};
-    if (typeof zp !== 'object' || Array.isArray(zp)) {
-      warnings.push(`${name}: Zeitplan nicht lesbar.`);
+    const notiz = r.notiz != null ? String(r.notiz) : null;
+    const ts = r.thermostate ?? r.thermostats;
+    const isObj = (t) => t && typeof t === 'object' && !Array.isArray(t);
+    if (Array.isArray(ts) && ts.some((t) => isObj(t) && (t.zeitplan || t.schedule))) {
+      // jedes Thermostat mit eigenem Plan
+      const thermos = ts.filter(isObj).map((t, i) => {
+        const tname = String(t.name ?? `Thermostat ${i + 1}`).trim();
+        return { name: tname, zeitplan: parseZeitplan(t.zeitplan ?? t.schedule, `${name} / ${tname}`, warnings) };
+      }).filter((t) => t.zeitplan);
+      if (!thermos.length) return;
+      rooms.push({ name, notiz, kind: 'einzeln', thermos });
     } else {
-      for (const [key, val] of Object.entries(zp)) {
-        const days = parseDayKey(key);
-        if (!days.length) { warnings.push(`${name}: „${key}“ ist kein erkannter Wochentag.`); continue; }
-        const pts = parsePoints(val, `${name} (${key})`, warnings);
-        days.forEach((d) => { zeitplan[d] = pts.map((p) => ({ ...p })); });
-      }
+      const zeitplan = parseZeitplan(r.zeitplan ?? r.schedule, name, warnings);
+      if (!zeitplan) return;
+      const names = Array.isArray(ts)
+        ? ts.map((t) => (isObj(t) ? t.name : t)).filter((n) => n != null && String(n).trim()).map((n) => String(n).trim())
+        : null;
+      rooms.push({ name, notiz, kind: 'gemeinsam', zeitplan, names: names?.length ? names : null });
     }
-    const missing = DAYS.filter((d) => !zeitplan[d]);
-    if (missing.length && missing.length < 7) {
-      warnings.push(`${name}: keine Angaben für ${missing.map((d) => DAY_SHORT[d]).join(', ')} – bleibt wie bisher.`);
-    }
-    if (missing.length === 7) { warnings.push(`${name}: kein Zeitplan gefunden – übersprungen.`); return; }
-    rooms.push({ name, notiz: r.notiz != null ? String(r.notiz) : null, zeitplan });
   });
   return { rooms, warnings };
 }
@@ -456,21 +580,47 @@ function parseImport(text) {
 }
 
 function mergeImported(imported) {
-  // Räume werden über den Namen zugeordnet. Räume, die nicht in der Antwort vorkommen, bleiben unverändert.
-  const next = state.raeume.map((r) => ({ ...r, zeitplan: { ...r.zeitplan } }));
+  // Räume und Thermostate werden über den Namen zugeordnet. Was nicht in der Antwort vorkommt, bleibt unverändert.
+  const next = state.raeume.map(cloneRoom);
   const status = [];
+  const norm = (n) => n.trim().toLowerCase();
+  const fill = (zp, prev) => {
+    const out = {};
+    DAYS.forEach((d) => (out[d] = (zp[d] ?? prev?.zeitplan[d] ?? []).map((p) => ({ ...p }))));
+    return out;
+  };
   for (const ir of imported.rooms) {
-    const existing = next.find((r) => r.name.trim().toLowerCase() === ir.name.toLowerCase());
-    const zeitplan = {};
-    DAYS.forEach((d) => (zeitplan[d] = ir.zeitplan[d] ?? existing?.zeitplan[d] ?? []));
-    if (existing) {
-      const changed = DAYS.some((d) => !sameDay([...existing.zeitplan[d]].sort(byTime), zeitplan[d]));
-      existing.zeitplan = zeitplan;
-      existing.modus = fitMode(zeitplan, existing.modus);
-      if (ir.notiz != null && ir.notiz.trim()) existing.notiz = ir.notiz.trim();
-      status.push({ room: existing, kind: changed ? 'chg' : 'same' });
+    const existing = next.find((r) => norm(r.name) === norm(ir.name));
+    const before = existing ? snapRoom(existing) : null;
+    const old = existing ? existing.thermostate : [];
+    let thermostate, gemeinsam;
+    if (ir.kind === 'gemeinsam') {
+      // ein Plan für alle Thermostate des Raums
+      const prev = old[0];
+      const zeitplan = fill(ir.zeitplan, prev);
+      const modus = fitMode(zeitplan, prev?.modus);
+      const names = ir.names ?? (old.length ? old.map((t) => t.name) : ['Thermostat 1']);
+      thermostate = names.map((n) => ({ id: old.find((t) => norm(t.name) === norm(n))?.id ?? uid(), name: n }));
+      old.forEach((t) => { if (!thermostate.some((x) => x.id === t.id)) thermostate.push({ id: t.id, name: t.name }); });
+      thermostate.forEach((t) => { t.modus = modus; t.zeitplan = fill(zeitplan); });
+      gemeinsam = true;
     } else {
-      const room = { id: uid(), name: ir.name, notiz: ir.notiz?.trim() || '', modus: fitMode(zeitplan), zeitplan };
+      thermostate = old.map((t) => cloneRoom(t));
+      for (const it of ir.thermos) {
+        const t = thermostate.find((x) => norm(x.name) === norm(it.name));
+        const zeitplan = fill(it.zeitplan, t);
+        if (t) { t.zeitplan = zeitplan; t.modus = fitMode(zeitplan, t.modus); }
+        else thermostate.push({ id: uid(), name: it.name, modus: fitMode(zeitplan), zeitplan });
+      }
+      gemeinsam = thermostate.length === 1;
+    }
+    if (existing) {
+      existing.thermostate = thermostate;
+      existing.gemeinsam = gemeinsam;
+      if (ir.notiz != null && ir.notiz.trim()) existing.notiz = ir.notiz.trim();
+      status.push({ room: existing, kind: snapRoom(existing) !== before ? 'chg' : 'same' });
+    } else {
+      const room = { id: uid(), name: ir.name, notiz: ir.notiz?.trim() || '', gemeinsam, thermostate };
       next.push(room);
       status.push({ room, kind: 'new' });
     }
@@ -485,8 +635,9 @@ const isStandalone = () => matchMedia('(display-mode: standalone)').matches || n
 const canShare = () => typeof navigator.share === 'function';
 const room = () => ui.draft;
 const cloneRoom = (r) => JSON.parse(JSON.stringify(r));
-const snapRoom = (r) => JSON.stringify([r.name, r.notiz, r.modus, DAYS.map((d) => sortedPts(r.zeitplan[d]))]);
-const snapSettings = (d) => JSON.stringify([d.haushalt.thermostat, d.haushalt.notiz, d.prompt]);
+const snapRoom = (r) => JSON.stringify([r.name, r.notiz, r.gemeinsam,
+  r.thermostate.map((t) => [t.name, t.modus, DAYS.map((d) => sortedPts(t.zeitplan[d]))])]);
+const snapSettings = (d) => JSON.stringify([d.haushalt.thermostat, d.haushalt.notiz, d.haushalt.gaspreis, d.haushalt.verbrauch, d.prompt]);
 const roomDirty = () => !!ui.draft && (ui.draftNew || snapRoom(ui.draft) !== ui.draftOrig);
 const settingsDirty = () => !!ui.sDraft && snapSettings(ui.sDraft) !== ui.sOrig;
 const isDirty = () => (ui.view === 'raum' ? roomDirty() : ui.view === 'einstellungen' ? settingsDirty() : false);
@@ -519,16 +670,21 @@ function confirmLeave() {
     ? `Der neue Raum „${ui.draft.name}“ wurde noch nicht gespeichert. Verwerfen?`
     : `Änderungen an „${ui.draft.name}“ wurden nicht gespeichert. Verwerfen?`);
 }
-const groupsOf = (r) => MODES[r.modus].groups;
-const groupIndexOf = (r, day) => groupsOf(r).findIndex((g) => g.includes(day));
-const curGroup = () => groupsOf(room())[ui.day];
-const curPts = () => room().zeitplan[curGroup()[0]];
+const groupsOf = (t) => MODES[t.modus].groups;
+const groupIndexOf = (t, day) => groupsOf(t).findIndex((g) => g.includes(day));
+// Thermostat, dessen Plan gerade bearbeitet wird
+const curThermo = () => { const r = room(); return r.gemeinsam ? r.thermostate[0] : r.thermostate[ui.thermo] ?? r.thermostate[0]; };
+const curGroup = () => groupsOf(curThermo())[ui.day];
+const curPts = () => curThermo().zeitplan[curGroup()[0]];
 
 // Schaltpunkte des ersten Tags der Gruppe auf die übrigen Tage der Gruppe übertragen
+// und bei „alle gleich eingestellt“ auf alle Thermostate des Raums
 function syncGroup() {
-  const r = room();
+  const t = curThermo();
   const [first, ...rest] = curGroup();
-  rest.forEach((d) => { r.zeitplan[d] = r.zeitplan[first].map((p) => ({ ...p })); });
+  rest.forEach((d) => { t.zeitplan[d] = t.zeitplan[first].map((p) => ({ ...p })); });
+  const r = room();
+  if (r.gemeinsam) r.thermostate.slice(1).forEach((x) => copyPlan(t, x));
 }
 
 function installHint() {
@@ -546,34 +702,43 @@ function viewRooms() {
   if (!state.raeume.length) {
     return installHint() + `<div class="empty">
       <h2>Noch keine Räume</h2>
-      <p class="muted">Leg für jedes Thermostat einen Raum an und trag dort denselben Zeitplan ein wie am Thermostat.</p>
+      <p class="muted">Leg deine Räume an, ordne ihnen ihre Thermostate zu und trag dort denselben Zeitplan ein wie am Thermostat.</p>
       <div class="chips">${ROOM_PRESETS.map((n) => `<button class="chip" data-action="add-room" data-name="${esc(n)}">+ ${esc(n)}</button>`).join('')}</div>
       <button class="btn primary" data-action="add-room">Eigenen Raum anlegen</button>
     </div>`;
   }
   const d = todayIdx();
   const m = nowMin();
-  const cards = state.raeume.map((r) => `
-    <button class="card" data-action="open-room" data-id="${r.id}">
-      <div class="room-head"><strong>${esc(r.name)}</strong><span class="muted small">jetzt ${fmtTemp(tempAt(r, d, m))}</span></div>
-      ${barHTML(r, d, m / 14.4)}
+  const cards = state.raeume.map((r) => {
+    const plans = plansOf(r);
+    const n = r.thermostate.length;
+    const info = n > 1 ? `<p class="muted small thermo-info">${n} Thermostate${r.gemeinsam ? ' · gleich eingestellt' : ''}</p>` : '';
+    const body = plans.length === 1
+      ? `<div class="room-head"><strong>${esc(r.name)}</strong><span class="muted small">jetzt ${fmtTemp(tempAt(plans[0], d, m))}</span></div>
+         ${info}${barHTML(plans[0], d, m / 14.4)}`
+      : `<div class="room-head"><strong>${esc(r.name)}</strong></div>${info}
+         ${plans.map((t) => `<div class="thermo-line"><span class="small">${esc(t.name)}</span><span class="muted small">jetzt ${fmtTemp(tempAt(t, d, m))}</span></div>
+         ${barHTML(t, d, m / 14.4)}`).join('')}`;
+    return `<button class="card" data-action="open-room" data-id="${r.id}">
+      ${body}
       ${r.notiz ? `<p class="muted small clamp">${esc(r.notiz)}</p>` : ''}
-    </button>`).join('');
-  return installHint() + `<h1 class="title">Räume</h1>
+    </button>`;
+  }).join('');
+  return installHint() + kpiHTML() + `<h1 class="title">Räume</h1>
     <p class="muted small">Heute, ${DAY_LONG[DAYS[d]]}</p>
     <div class="list">${cards}</div>
     <button class="btn block" data-action="add-room">+ Raum hinzufügen</button>`;
 }
 
-function copyPanel(r) {
+function copyPanel(t) {
   const quick = [['Mo–Fr', DAYS.slice(0, 5)], ['Sa + So', ['sa', 'so']], ['Alle', DAYS]];
-  const groups = groupsOf(r);
+  const groups = groupsOf(t);
   return `<div class="card">
     <p class="small" style="margin-top:0">Schaltpunkte von <strong>${groupLabel(groups[ui.day], true)}</strong> übernehmen für:</p>
     <div class="chips">${groups.map((g, i) => i === ui.day ? '' : `
       <label class="chip check"><input type="checkbox" value="${i}" data-field="copy-target" ${ui.copyTargets.has(i) ? 'checked' : ''}>${groupLabel(g)}</label>`).join('')}
     </div>
-    ${r.modus === 'einzeln' ? `<div class="chips">${quick.map(([label, days]) => `<button class="chip" data-action="copy-quick" data-days="${days.join(',')}">${label}</button>`).join('')}</div>` : ''}
+    ${t.modus === 'einzeln' ? `<div class="chips">${quick.map(([label, days]) => `<button class="chip" data-action="copy-quick" data-days="${days.join(',')}">${label}</button>`).join('')}</div>` : ''}
     <div class="row"><button class="btn primary" data-action="do-copy">Übernehmen</button><button class="btn ghost" data-action="toggle-copy">Abbrechen</button></div>
   </div>`;
 }
@@ -581,11 +746,14 @@ function copyPanel(r) {
 function viewRoom() {
   const r = room();
   if (!r) { ui.view = 'raeume'; return viewRooms(); }
-  const groups = groupsOf(r);
+  if (!(ui.thermo >= 0 && ui.thermo < r.thermostate.length)) ui.thermo = 0;
+  const t = curThermo();
+  const ts = r.thermostate;
+  const groups = groupsOf(t);
   if (!(ui.day >= 0 && ui.day < groups.length)) ui.day = 0;
   const g = groups[ui.day];
-  r.zeitplan[g[0]].sort(byTime);
-  const pts = r.zeitplan[g[0]];
+  t.zeitplan[g[0]].sort(byTime);
+  const pts = t.zeitplan[g[0]];
   const dup = new Set(pts.map((p) => p.t).filter((t, i, a) => a.indexOf(t) !== i));
 
   const rows = pts.length ? pts.map((p, i) => `
@@ -606,9 +774,20 @@ function viewRoom() {
     <label class="field"><span>Notiz für die KI <em class="muted">(optional)</em></span>
       <textarea data-field="room-notiz" rows="2" placeholder="z. B. nur abends genutzt, Nordseite, Fenster oft gekippt">${esc(r.notiz)}</textarea></label>
 
-    <h2 class="sub">Woche</h2>
-    <div class="seg small">${MODE_ORDER.map((m) => `<button class="${r.modus === m ? 'active' : ''}" data-action="mode" data-mode="${m}">${MODES[m].label}</button>`).join('')}</div>
-    <div class="week ${r.modus !== 'einzeln' ? 'wide' : ''}" id="week">${weekHTML(r, ui.day)}</div>
+    <h2 class="sub">Thermostate</h2>
+    <div class="thermos">${ts.map((x, i) => `
+      <div class="thermo-row">
+        <input data-field="th-name" data-i="${i}" value="${esc(x.name)}" autocomplete="off" aria-label="Name des Thermostats">
+        ${ts.length > 1 ? `<button class="icon" data-action="del-thermo" data-i="${i}" aria-label="Thermostat entfernen">×</button>` : ''}
+      </div>`).join('')}
+    </div>
+    <div class="row"><button class="btn" data-action="add-thermo">+ Thermostat</button></div>
+    ${ts.length > 1 ? `<label class="toggle">Alle gleich eingestellt <input type="checkbox" data-field="gemeinsam" ${r.gemeinsam ? 'checked' : ''}></label>` : ''}
+
+    <h2 class="sub">Woche${ts.length > 1 ? (r.gemeinsam ? ' – alle Thermostate' : '') : ''}</h2>
+    ${ts.length > 1 && !r.gemeinsam ? `<div class="chips">${ts.map((x, i) => `<button class="chip ${i === ui.thermo ? 'active' : ''}" data-action="pick-thermo" data-i="${i}">${esc(x.name)}</button>`).join('')}</div>` : ''}
+    <div class="seg small">${MODE_ORDER.map((m) => `<button class="${t.modus === m ? 'active' : ''}" data-action="mode" data-mode="${m}">${MODES[m].label}</button>`).join('')}</div>
+    <div class="week ${t.modus !== 'einzeln' ? 'wide' : ''}" id="week">${weekHTML(t, ui.day)}</div>
 
     <h2 class="sub">${groupLabel(g, true)}</h2>
     <p class="muted small">Jede Temperatur gilt ab ihrer Uhrzeit bis zum nächsten Schaltpunkt.</p>
@@ -618,7 +797,7 @@ function viewRoom() {
       <button class="btn" data-action="add-pt">+ Schaltpunkt</button>
       ${groups.length > 1 ? `<button class="btn" data-action="toggle-copy">${groupLabel(g)} kopieren …</button>` : ''}
     </div>
-    ${ui.copyOpen && groups.length > 1 ? copyPanel(r) : ''}
+    ${ui.copyOpen && groups.length > 1 ? copyPanel(t) : ''}
     ${ui.draftNew ? '' : '<div class="row" style="margin-top:28px"><button class="btn ghost danger" data-action="del-room">Raum löschen</button></div>'}
     ${saveBarHTML(ui.draftNew ? 'Neuer Raum – noch nicht gespeichert' : 'Ungespeicherte Änderungen', 'discard', 'save-room')}`;
 }
@@ -629,7 +808,8 @@ function previewHTML() {
   const cards = p.status.map((s) => `
     <div class="card preview">
       <div class="room-head"><strong>${esc(s.room.name)}</strong><span class="badge ${label[s.kind][1]}">${label[s.kind][0]}</span></div>
-      <div class="week">${weekHTML(s.room, -1, false)}</div>
+      ${plansOf(s.room).map((t) => `${s.room.thermostate.length > 1 ? `<p class="small thermo-label">${esc(s.room.gemeinsam ? s.room.thermostate.map((x) => x.name).join(', ') : t.name)}</p>` : ''}
+      <div class="week">${weekHTML(t, -1, false)}</div>`).join('')}
     </div>`).join('');
   const untouched = p.untouched.length
     ? `<p class="muted small">Nicht in der Antwort, bleibt wie es ist: ${p.untouched.map((r) => esc(r.name)).join(', ')}</p>` : '';
@@ -665,7 +845,7 @@ function viewExport() {
     <p class="muted small">Einfach in ChatGPT, Claude &amp; Co. einfügen. Den Prompt kannst du unter Einstellungen anpassen.</p>
 
     <h2 class="sub">Antwort der KI übernehmen</h2>
-    <p class="muted small">Füg die komplette Antwort ein – der Codeblock wird automatisch gefunden. Räume werden über den Namen zugeordnet.</p>
+    <p class="muted small">Füg die komplette Antwort ein – der Codeblock wird automatisch gefunden. Räume und Thermostate werden über den Namen zugeordnet.</p>
     <textarea class="code" data-field="import-text" rows="6" placeholder="Antwort hier einfügen …">${esc(ui.importText)}</textarea>
     <div class="row">
       ${navigator.clipboard?.readText ? '<button class="btn" data-action="paste">Aus Zwischenablage</button>' : ''}
@@ -688,6 +868,15 @@ function viewSettings() {
         <input data-field="h-thermostat" value="${esc(h.thermostat)}" placeholder="z. B. tado X, FRITZ!DECT 302, Homematic IP" autocomplete="off"></label>
       <label class="field"><span>Über den Haushalt</span>
         <textarea data-field="h-notiz" rows="4" placeholder="z. B. 2 Personen, Mo–Fr 7:30–17:00 außer Haus, Altbau, Gasheizung, friere schnell">${esc(h.notiz)}</textarea></label>
+    </section>
+
+    <section class="card" id="kosten">
+      <h2 class="sub">Energiekosten</h2>
+      <p class="muted small">Für den Euro-Betrag bei „Energie gespart“. Leer lassen = Standardwert. Beides steht auf deiner Gasrechnung.</p>
+      <label class="field"><span>Gaspreis in ct/kWh</span>
+        <input data-field="h-gaspreis" inputmode="decimal" value="${esc(h.gaspreis)}" placeholder="${fmtNum(GASPREIS_STANDARD)} (Ø Haushalt 2026)" autocomplete="off"></label>
+      <label class="field"><span>Gasverbrauch fürs Heizen in kWh pro Jahr</span>
+        <input data-field="h-verbrauch" inputmode="numeric" value="${esc(h.verbrauch)}" placeholder="${VERBRAUCH_STANDARD.toLocaleString('de-DE')} (typische Wohnung)" autocomplete="off"></label>
     </section>
 
     <section class="card">
@@ -730,7 +919,7 @@ function render() {
 function updateWeek() {
   const el = document.getElementById('week');
   const r = room();
-  if (el && r) el.innerHTML = weekHTML(r, ui.day);
+  if (el && r) el.innerHTML = weekHTML(curThermo(), ui.day);
 }
 
 async function showPersistStatus() {
@@ -786,7 +975,8 @@ function openRoom(r, isNew = false) {
   ui.draft = cloneRoom(r);
   ui.draftOrig = snapRoom(r);
   ui.draftNew = isNew;
-  ui.day = Math.max(0, groupIndexOf(room(), DAYS[todayIdx()]));
+  ui.thermo = 0;
+  ui.day = Math.max(0, groupIndexOf(curThermo(), DAYS[todayIdx()]));
   ui.copyOpen = false;
   ui.view = 'raum';
   history.pushState({ v: 'raum' }, '');
@@ -804,6 +994,12 @@ window.addEventListener('popstate', () => {
 
 const actions = {
   'go': (el) => setView(el.dataset.view),
+
+  'go-kosten': () => {
+    setView('einstellungen');
+    const sec = document.getElementById('kosten');
+    sec?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  },
 
   'dismiss-hint': () => { try { localStorage.setItem(HINT_KEY, '1'); } catch { /* egal */ } render(); },
 
@@ -831,7 +1027,15 @@ const actions = {
   'save-room': () => {
     const d = ui.draft;
     d.name = d.name.trim() || 'Raum';
-    DAYS.forEach((day) => d.zeitplan[day].sort(byTime));
+    // Thermostatnamen: leer → Standardname, doppelte durchnummerieren
+    const seen = new Set();
+    d.thermostate.forEach((t, i) => {
+      let n = t.name.trim() || `Thermostat ${i + 1}`;
+      for (let k = 2; seen.has(n.toLowerCase()); k++) n = `${t.name.trim() || 'Thermostat'} ${k}`;
+      seen.add(n.toLowerCase());
+      t.name = n;
+      DAYS.forEach((day) => t.zeitplan[day].sort(byTime));
+    });
     const copy = cloneRoom(d);
     const i = state.raeume.findIndex((x) => x.id === d.id);
     if (i >= 0) state.raeume[i] = copy; else state.raeume.push(copy);
@@ -847,7 +1051,8 @@ const actions = {
     if (ui.draftNew) { ui.draftNew = false; ui.draftOrig = snapRoom(ui.draft); actions.back(); return; }
     const saved = state.raeume.find((x) => x.id === ui.draft.id);
     ui.draft = cloneRoom(saved);
-    ui.day = Math.min(ui.day, groupsOf(ui.draft).length - 1);
+    ui.thermo = Math.min(ui.thermo, ui.draft.thermostate.length - 1);
+    ui.day = Math.min(ui.day, groupsOf(curThermo()).length - 1);
     ui.copyOpen = false;
     render();
   },
@@ -858,8 +1063,39 @@ const actions = {
     render();
   },
 
-  'mode': (el) => {
+  'pick-thermo': (el) => {
+    ui.thermo = +el.dataset.i;
+    ui.day = Math.min(ui.day, groupsOf(curThermo()).length - 1);
+    ui.copyOpen = false;
+    render();
+  },
+
+  'add-thermo': () => {
     const r = room();
+    const t = makeThermo(`Thermostat ${r.thermostate.length + 1}`, curThermo());
+    r.thermostate.push(t);
+    if (!r.gemeinsam) ui.thermo = r.thermostate.length - 1;
+    render();
+    const input = document.querySelector(`[data-field="th-name"][data-i="${r.thermostate.length - 1}"]`);
+    input?.focus();
+    input?.select();
+  },
+
+  'del-thermo': (el) => {
+    const r = room();
+    const i = +el.dataset.i;
+    if (r.thermostate.length <= 1) return;
+    if (!confirm(`Thermostat „${r.thermostate[i].name}“ entfernen?`)) return;
+    r.thermostate.splice(i, 1);
+    if (r.thermostate.length === 1) r.gemeinsam = true;
+    ui.thermo = Math.min(ui.thermo, r.thermostate.length - 1);
+    ui.day = Math.min(ui.day, groupsOf(curThermo()).length - 1);
+    ui.copyOpen = false;
+    render();
+  },
+
+  'mode': (el) => {
+    const r = curThermo();
     const next = el.dataset.mode;
     if (!MODES[next] || r.modus === next) return;
     const keep = curGroup()[0];
@@ -874,6 +1110,7 @@ const actions = {
     r.modus = next;
     ui.day = Math.max(0, groupIndexOf(r, keep));
     ui.copyOpen = false;
+    syncGroup();
     render();
   },
 
@@ -911,7 +1148,7 @@ const actions = {
   },
 
   'do-copy': () => {
-    const r = room();
+    const r = curThermo();
     const src = curPts();
     const groups = groupsOf(r);
     if (!ui.copyTargets.size) { toast('Bitte mindestens einen Tag wählen'); return; }
@@ -920,6 +1157,7 @@ const actions = {
     toast(`Übernommen für ${labels.join(', ')}`);
     ui.copyOpen = false;
     ui.copyTargets = new Set();
+    syncGroup();
     render();
   },
 
@@ -1043,7 +1281,9 @@ document.addEventListener('click', (e) => {
   const tab = e.target.closest('[data-tab]');
   if (tab) {
     const t = tab.dataset.tab;
-    if (t === ui.view || (ui.view === 'raum' && t === 'raeume')) return;
+    if (t === ui.view) return;
+    // „Räume“ im geöffneten Raum = zurück zur Liste (mit Rückfrage bei ungespeicherten Änderungen)
+    if (ui.view === 'raum' && t === 'raeume') { actions.back(); return; }
     if (!confirmLeave()) return;
     ui.draft = null;
     setView(tab.dataset.tab);
@@ -1063,6 +1303,26 @@ async function onField(e) {
   switch (f) {
     case 'room-name': r.name = el.value; updateSaveBar(); break;
     case 'room-notiz': r.notiz = el.value; updateSaveBar(); break;
+    case 'th-name': r.thermostate[+el.dataset.i].name = el.value; updateSaveBar(); break;
+    case 'gemeinsam': {
+      if (!isChange) return;
+      if (el.checked) {
+        const src = r.thermostate[ui.thermo] ?? r.thermostate[0];
+        if (r.thermostate.some((t) => !samePlan(t, src))
+          && !confirm(`Die Thermostate sind unterschiedlich eingestellt. Alle übernehmen den Zeitplan von „${src.name}“. Fortfahren?`)) {
+          el.checked = false;
+          return;
+        }
+        r.thermostate.forEach((t) => { if (t !== src) copyPlan(src, t); });
+        r.gemeinsam = true;
+      } else {
+        r.gemeinsam = false;
+      }
+      ui.thermo = 0;
+      ui.copyOpen = false;
+      render();
+      break;
+    }
     case 'pt-time': {
       if (!isTime(el.value)) return;
       curPts()[+el.dataset.i].t = el.value;
@@ -1084,6 +1344,8 @@ async function onField(e) {
     case 'import-text': ui.importText = el.value; break;
     case 'h-thermostat': ui.sDraft.haushalt.thermostat = el.value; updateSaveBar(); break;
     case 'h-notiz': ui.sDraft.haushalt.notiz = el.value; updateSaveBar(); break;
+    case 'h-gaspreis': ui.sDraft.haushalt.gaspreis = el.value; updateSaveBar(); break;
+    case 'h-verbrauch': ui.sDraft.haushalt.verbrauch = el.value; updateSaveBar(); break;
     case 'prompt': {
       const v = el.value;
       ui.sDraft.prompt = v.trim() === DEFAULT_PROMPT.trim() || !v.trim() ? null : v;
