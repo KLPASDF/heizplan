@@ -7,7 +7,7 @@ KI kann wieder eingefügt und übernommen werden.
 ## Funktionen
 
 - Räume mit einem oder mehreren Thermostaten – wahlweise alle gleich eingestellt oder jedes mit eigenem Plan
-- Wochenplan je Thermostat (Schaltpunkte „ab Uhrzeit → Temperatur“), Tage kopieren
+- Wochenplan je Thermostat (Zeiträume „von–bis → Temperatur“), Tage kopieren
 - Pro Raum wählbar, wie gepflegt wird: **Mo–So** (ein Plan für alle Tage), **Mo–Fr, Sa, So** oder **Einzeln** (jeder Tag separat)
 - Änderungen an einem Raum und in den Einstellungen werden erst mit **Speichern** übernommen; beim Verlassen mit ungespeicherten Änderungen kommt eine Rückfrage
 - Speichern auf dem Gerät (localStorage), offline nutzbar

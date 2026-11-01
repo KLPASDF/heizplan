@@ -174,11 +174,18 @@ button.card:active { transform: scale(.99); }
   display: flex; align-items: center; gap: 10px;
   background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 6px 6px 6px 10px;
 }
-.point.dup { border-color: var(--danger); }
+.point { gap: 8px; padding-left: 6px; flex-wrap: wrap; }
+.point.issue { border-color: var(--danger); box-shadow: inset 0 0 0 1px var(--danger); }
+.range { display: flex; align-items: center; gap: 6px; flex: 1 1 190px; min-width: 0; }
 .point input[type=time] {
-  min-height: 44px; border: 1px solid var(--line); border-radius: 10px; padding: 0 10px;
+  min-height: 44px; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px;
   background: var(--bg); font-variant-numeric: tabular-nums; font-weight: 600; flex: 1; min-width: 0;
 }
+.point .stepper { margin-left: auto; }
+.bar span.gap { background: repeating-linear-gradient(45deg, var(--card) 0 4px, var(--line) 4px 8px); }
+.bar span.over { background: repeating-linear-gradient(45deg, var(--danger) 0 4px, transparent 4px 8px); }
+.warn-mark { color: var(--danger); font-weight: 800; }
+#issues .warn ul { margin: 0; padding-left: 18px; }
 .stepper { display: flex; align-items: center; gap: 4px; flex: none; }
 .stepper button {
   width: 44px; height: 44px; border-radius: 10px; border: 1px solid var(--line);
@@ -269,3 +276,4 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
   font-weight: 600; font-size: 14px; transition: .2s ease; max-width: calc(100% - 32px); text-align: center; z-index: 10;
 }
 #toast.show { opacity: 1; transform: translate(-50%, 0); }
+.icon-space { width: 44px; flex: none; }

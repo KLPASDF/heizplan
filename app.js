@@ -54,6 +54,7 @@ const toMin = (t) => { const [h, m] = t.split(':').map(Number); return h * 60 + 
 const byTime = (a, b) => toMin(a.t) - toMin(b.t);
 const todayIdx = () => (new Date().getDay() + 6) % 7;
 const nowMin = () => { const d = new Date(); return d.getHours() * 60 + d.getMinutes(); };
+const hhmm = (m) => pad(Math.floor(m / 60)) + ':' + pad(m % 60);
 const fmtNum = (c) => c.toLocaleString('de-DE', { maximumFractionDigits: 1 });
 const fmtTemp = (c) => (c == null ? '–' : fmtNum(c) + ' °C');
 
@@ -76,7 +77,8 @@ function parseTemp(v) {
 
 /* ---------- Zustand ---------- */
 
-function defaultDay() { return [{ t: '06:00', c: 21 }, { t: '22:00', c: 17 }]; }
+// Neuer Raum: ein Zeitraum über den ganzen Tag
+function defaultDay() { return [{ t: '00:00', c: 20 }]; }
 
 function makeThermo(name, src) {
   const zeitplan = {};
@@ -108,7 +110,13 @@ function groupLabel(days, long = false) {
   return `${names[days[0]]}${long ? ' – ' : '–'}${names[days.at(-1)]}`;
 }
 
-const sortedPts = (pts) => [...pts].sort(byTime);
+// Sortiert Schaltpunkte {t, c} bzw. Zeiträume {von, bis, c} nach Uhrzeit
+// Zeiträume ohne Uhrzeit (gerade erst angelegt) stehen am Ende
+const startMin = (p) => { const v = p.t ?? p.von; return isTime(v) ? toMin(v) : 1e4; };
+const sortedPts = (pts) => [...pts].sort((a, b) => startMin(a) - startMin(b) || bisMin(a.bis) - bisMin(b.bis));
+// „bis 00:00“ bzw. „bis 24:00“ = bis Mitternacht
+const bisMin = (t) => (t == null ? 0 : t === '00:00' || t === '24:00' ? 1440 : isTime(t) ? toMin(t) : 1e4);
+const complete = (r) => isTime(r.von) && isTime(r.bis === '24:00' ? '00:00' : r.bis);
 
 // Passt der Zeitplan zum Modus? (alle Tage einer Gruppe gleich)
 function fitsMode(zeitplan, mode) {
@@ -290,9 +298,14 @@ function tempAt(room, dayIndex, minute) {
 }
 
 function barHTML(room, dayIndex, nowPct) {
-  const spans = segments(room, dayIndex).map((s) => {
+  return segsHTML(segments(room, dayIndex), nowPct);
+}
+
+function segsHTML(segs, nowPct) {
+  const spans = segs.map((s) => {
     const w = (s.to - s.from) / 14.4;
     const label = w > 11 && s.c != null ? `<em>${fmtNum(s.c)}°</em>` : '';
+    if (s.kind) return `<span class="${s.kind}" style="width:${w}%"></span>`;
     return `<span style="width:${w}%;background:${tempColor(s.c)}">${label}</span>`;
   }).join('');
   const now = nowPct != null ? `<i class="now" style="left:${nowPct}%"></i>` : '';
@@ -304,7 +317,11 @@ function weekHTML(plan, activeGroup, interactive = true) {
   const rows = groups.map((g, i) => {
     const tag = interactive ? 'button' : 'div';
     const attrs = interactive ? ` data-action="pick-day" data-day="${i}"` : '';
-    return `<${tag} class="week-row ${interactive && i === activeGroup ? 'active' : ''}"${attrs}><span>${groupLabel(g)}</span>${barHTML(plan, DAYS.indexOf(g[0]))}</${tag}>`;
+    // im Raum-Editor liegen Zeiträume vor, sonst Schaltpunkte
+    const rows = interactive && plan.zeitplan[g[0]];
+    const warn = interactive && dayIssues(rows).msgs.length ? ' <b class="warn-mark" title="Lücke oder Überschneidung">!</b>' : '';
+    const bar = interactive ? segsHTML(rowSegs(rows)) : barHTML(plan, DAYS.indexOf(g[0]));
+    return `<${tag} class="week-row ${interactive && i === activeGroup ? 'active' : ''}"${attrs}><span>${groupLabel(g)}${warn}</span>${bar}</${tag}>`;
   }).join('');
   const ticks = `<div class="ticks"><span></span><div>${[0, 6, 12, 18, 24].map((h) => `<i style="left:${(h / 24) * 100}%">${h}</i>`).join('')}</div></div>`;
   return rows + ticks;
@@ -372,7 +389,7 @@ function kpiHTML() {
 /* ---------- Export ---------- */
 
 function sameDay(a, b) {
-  return a.length === b.length && a.every((p, i) => p.t === b[i].t && p.c === b[i].c);
+  return a.length === b.length && a.every((p, i) => p.t === b[i].t && p.von === b[i].von && p.bis === b[i].bis && p.c === b[i].c);
 }
 
 function groupDays(zeitplan) {
@@ -675,9 +692,9 @@ const groupIndexOf = (t, day) => groupsOf(t).findIndex((g) => g.includes(day));
 // Thermostat, dessen Plan gerade bearbeitet wird
 const curThermo = () => { const r = room(); return r.gemeinsam ? r.thermostate[0] : r.thermostate[ui.thermo] ?? r.thermostate[0]; };
 const curGroup = () => groupsOf(curThermo())[ui.day];
-const curPts = () => curThermo().zeitplan[curGroup()[0]];
+const curPts = () => curThermo().zeitplan[curGroup()[0]]; // im Editor: Zeiträume
 
-// Schaltpunkte des ersten Tags der Gruppe auf die übrigen Tage der Gruppe übertragen
+// Zeitplan des ersten Tags der Gruppe auf die übrigen Tage der Gruppe übertragen
 // und bei „alle gleich eingestellt“ auf alle Thermostate des Raums
 function syncGroup() {
   const t = curThermo();
@@ -685,6 +702,85 @@ function syncGroup() {
   rest.forEach((d) => { t.zeitplan[d] = t.zeitplan[first].map((p) => ({ ...p })); });
   const r = room();
   if (r.gemeinsam) r.thermostate.slice(1).forEach((x) => copyPlan(t, x));
+}
+
+/* ---------- Zeiträume (Raum-Editor) ----------
+   Im Editor wird jeder Tag als Liste „von–bis → °C“ gepflegt. Gespeichert werden weiterhin Schaltpunkte,
+   weil Thermostate und KI-Export so arbeiten. Umgewandelt wird beim Öffnen und beim Speichern. */
+
+// Schaltpunkte → Zeiträume (je Tagesgruppe aus dem ersten Tag, wie im Editor angezeigt)
+function toDraft(r) {
+  const d = cloneRoom(r);
+  d.thermostate.forEach((t, k) => {
+    const src = r.thermostate[k];
+    MODES[t.modus].groups.forEach((g) => {
+      const rows = segments(src, DAYS.indexOf(g[0])).map((s) => ({ von: hhmm(s.from), bis: hhmm(s.to), c: s.c ?? 20 }));
+      g.forEach((day) => { t.zeitplan[day] = rows.map((x) => ({ ...x })); });
+    });
+  });
+  return d;
+}
+
+// Zeiträume → Schaltpunkte (setzt einen lückenlosen Tag voraus)
+function fromDraft(d) {
+  const r = cloneRoom(d);
+  r.thermostate.forEach((t) => DAYS.forEach((day) => {
+    t.zeitplan[day] = sortedPts(t.zeitplan[day]).map((x) => ({ t: x.von, c: x.c }));
+  }));
+  return r;
+}
+
+// Abschnitte für den Balken; Lücken und Überschneidungen werden markiert
+function rowSegs(rows) {
+  const iv = rows.filter(complete).map((r) => ({ a: toMin(r.von), b: bisMin(r.bis), c: r.c })).filter((x) => x.b > x.a);
+  const cuts = [...new Set([0, 1440, ...iv.flatMap((x) => [x.a, x.b])])].sort((x, y) => x - y);
+  const segs = [];
+  for (let k = 0; k < cuts.length - 1; k++) {
+    const from = cuts[k], to = cuts[k + 1];
+    const cov = iv.filter((x) => x.a <= from && x.b >= to);
+    segs.push({ from, to, c: cov.length === 1 ? cov[0].c : null, kind: !cov.length ? 'gap' : cov.length > 1 ? 'over' : '' });
+  }
+  return segs;
+}
+
+// Prüft einen Tag: Lücken, Überschneidungen, „bis“ vor „von“. bad = Indizes betroffener Zeilen
+function dayIssues(rows) {
+  const msgs = [];
+  const bad = new Set();
+  rows.forEach((r, i) => {
+    if (complete(r)) return;
+    bad.add(i);
+    msgs.push('Neuer Zeitraum: bitte „von“ und „bis“ eintragen.');
+  });
+  const iv = rows.map((r, i) => ({ i, a: toMin(r.von), b: bisMin(r.bis) })).filter((x) => complete(rows[x.i]));
+  iv.filter((x) => x.b <= x.a).forEach((x) => {
+    bad.add(x.i);
+    msgs.push(`${hhmm(x.a)}–${rows[x.i].bis}: „bis“ muss nach „von“ liegen.`);
+  });
+  let end = 0, endIdx = -1;
+  for (const x of iv.filter((v) => v.b > v.a).sort((p, q) => p.a - q.a || p.b - q.b)) {
+    if (x.a > end) msgs.push(`Lücke ${hhmm(end)}–${hhmm(x.a)}: hier ist keine Temperatur festgelegt.`);
+    if (x.a < end) {
+      msgs.push(`${hhmm(x.a)}–${hhmm(Math.min(end, x.b))} ist doppelt belegt.`);
+      bad.add(x.i).add(endIdx);
+    }
+    if (x.b > end) { end = x.b; endIdx = x.i; }
+  }
+  if (end < 1440) msgs.push(rows.length ? `Lücke ${hhmm(end)}–24:00: hier ist keine Temperatur festgelegt.` : 'Noch kein Zeitraum eingetragen.');
+  return { msgs, bad };
+}
+
+const issuesHTML = (rows) => {
+  const { msgs } = dayIssues(rows);
+  return msgs.length ? `<div class="warn"><ul>${msgs.map((m) => `<li>${esc(m)}</li>`).join('')}</ul></div>` : '';
+};
+
+function updateIssues() {
+  const rows = curPts();
+  const { bad } = dayIssues(rows);
+  const box = document.getElementById('issues');
+  if (box) box.innerHTML = issuesHTML(rows);
+  document.querySelectorAll('.points .point').forEach((el, i) => el.classList.toggle('issue', bad.has(i)));
 }
 
 function installHint() {
@@ -734,7 +830,7 @@ function copyPanel(t) {
   const quick = [['Mo–Fr', DAYS.slice(0, 5)], ['Sa + So', ['sa', 'so']], ['Alle', DAYS]];
   const groups = groupsOf(t);
   return `<div class="card">
-    <p class="small" style="margin-top:0">Schaltpunkte von <strong>${groupLabel(groups[ui.day], true)}</strong> übernehmen für:</p>
+    <p class="small" style="margin-top:0">Zeiträume von <strong>${groupLabel(groups[ui.day], true)}</strong> übernehmen für:</p>
     <div class="chips">${groups.map((g, i) => i === ui.day ? '' : `
       <label class="chip check"><input type="checkbox" value="${i}" data-field="copy-target" ${ui.copyTargets.has(i) ? 'checked' : ''}>${groupLabel(g)}</label>`).join('')}
     </div>
@@ -752,21 +848,25 @@ function viewRoom() {
   const groups = groupsOf(t);
   if (!(ui.day >= 0 && ui.day < groups.length)) ui.day = 0;
   const g = groups[ui.day];
-  t.zeitplan[g[0]].sort(byTime);
+  // nach „von“ sortiert anzeigen (beim Tippen wird nicht umsortiert, erst beim Verlassen des Felds)
   const pts = t.zeitplan[g[0]];
-  const dup = new Set(pts.map((p) => p.t).filter((t, i, a) => a.indexOf(t) !== i));
-
-  const rows = pts.length ? pts.map((p, i) => `
-    <div class="point ${dup.has(p.t) ? 'dup' : ''}">
-      <input type="time" step="900" value="${p.t}" data-field="pt-time" data-i="${i}" aria-label="Uhrzeit">
+  pts.splice(0, pts.length, ...sortedPts(pts));
+  const { bad } = dayIssues(pts);
+  const rows = pts.map((p, i) => `
+    <div class="point ${bad.has(i) ? 'issue' : ''}">
+      <span class="swatch" style="background:${tempColor(p.c)}"></span>
+      <div class="range">
+        <input type="time" step="60" value="${p.von}" data-field="pt-von" data-i="${i}" aria-label="Von (Uhrzeit)">
+        <span class="muted">–</span>
+        <input type="time" step="60" value="${p.bis === '24:00' ? '00:00' : p.bis}" data-field="pt-bis" data-i="${i}" aria-label="Bis (Uhrzeit)">
+      </div>
       <div class="stepper">
         <button data-action="temp" data-i="${i}" data-delta="-0.5" aria-label="kälter">−</button>
         <output>${fmtTemp(p.c)}</output>
         <button data-action="temp" data-i="${i}" data-delta="0.5" aria-label="wärmer">+</button>
       </div>
-      <button class="icon" data-action="del-pt" data-i="${i}" aria-label="Schaltpunkt löschen">×</button>
-    </div>`).join('')
-    : `<p class="muted small">Kein Schaltpunkt – es gilt durchgehend die letzte Temperatur vom Vortag.</p>`;
+      ${pts.length > 1 ? `<button class="icon" data-action="del-pt" data-i="${i}" aria-label="Zeitraum löschen">×</button>` : '<span class="icon-space"></span>'}
+    </div>`).join('');
 
   return `
     <button class="link" data-action="back">‹ Alle Räume</button>
@@ -790,11 +890,11 @@ function viewRoom() {
     <div class="week ${t.modus !== 'einzeln' ? 'wide' : ''}" id="week">${weekHTML(t, ui.day)}</div>
 
     <h2 class="sub">${groupLabel(g, true)}</h2>
-    <p class="muted small">Jede Temperatur gilt ab ihrer Uhrzeit bis zum nächsten Schaltpunkt.</p>
+    <p class="muted small">Die Zeiträume sollen den ganzen Tag von 00:00 bis 24:00 lückenlos abdecken. „bis 00:00“ heißt bis Mitternacht.</p>
     <div class="points">${rows}</div>
-    ${dup.size ? `<p class="warn">Eine Uhrzeit kommt doppelt vor.</p>` : ''}
+    <div id="issues">${issuesHTML(pts)}</div>
     <div class="row">
-      <button class="btn" data-action="add-pt">+ Schaltpunkt</button>
+      <button class="btn" data-action="add-pt">+ Zeitraum</button>
       ${groups.length > 1 ? `<button class="btn" data-action="toggle-copy">${groupLabel(g)} kopieren …</button>` : ''}
     </div>
     ${ui.copyOpen && groups.length > 1 ? copyPanel(t) : ''}
@@ -972,8 +1072,8 @@ function setView(v) {
 }
 
 function openRoom(r, isNew = false) {
-  ui.draft = cloneRoom(r);
-  ui.draftOrig = snapRoom(r);
+  ui.draft = toDraft(r);
+  ui.draftOrig = snapRoom(ui.draft);
   ui.draftNew = isNew;
   ui.thermo = 0;
   ui.day = Math.max(0, groupIndexOf(curThermo(), DAYS[todayIdx()]));
@@ -1034,9 +1134,22 @@ const actions = {
       for (let k = 2; seen.has(n.toLowerCase()); k++) n = `${t.name.trim() || 'Thermostat'} ${k}`;
       seen.add(n.toLowerCase());
       t.name = n;
-      DAYS.forEach((day) => t.zeitplan[day].sort(byTime));
     });
-    const copy = cloneRoom(d);
+    // Erst speichern, wenn jeder Tag lückenlos und ohne Überschneidung ist – sonst zur ersten Stelle springen
+    for (const [k, t] of d.thermostate.entries()) {
+      if (d.gemeinsam && k > 0) break;
+      const gi = groupsOf(t).findIndex((g) => dayIssues(t.zeitplan[g[0]]).msgs.length);
+      if (gi >= 0) {
+        ui.thermo = k;
+        ui.day = gi;
+        ui.copyOpen = false;
+        render();
+        document.getElementById('issues')?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+        toast(`${groupLabel(groupsOf(t)[gi])}${d.thermostate.length > 1 && !d.gemeinsam ? ` (${t.name})` : ''}: bitte zuerst Lücken bzw. Überschneidungen beheben`);
+        return;
+      }
+    }
+    const copy = fromDraft(d);
     const i = state.raeume.findIndex((x) => x.id === d.id);
     if (i >= 0) state.raeume[i] = copy; else state.raeume.push(copy);
     ui.draftNew = false;
@@ -1050,7 +1163,7 @@ const actions = {
     if (!confirm(ui.draftNew ? 'Neuen Raum verwerfen?' : 'Alle Änderungen seit dem letzten Speichern verwerfen?')) return;
     if (ui.draftNew) { ui.draftNew = false; ui.draftOrig = snapRoom(ui.draft); actions.back(); return; }
     const saved = state.raeume.find((x) => x.id === ui.draft.id);
-    ui.draft = cloneRoom(saved);
+    ui.draft = toDraft(saved);
     ui.thermo = Math.min(ui.thermo, ui.draft.thermostate.length - 1);
     ui.day = Math.min(ui.day, groupsOf(curThermo()).length - 1);
     ui.copyOpen = false;
@@ -1121,16 +1234,22 @@ const actions = {
     render();
   },
 
+  // Neuer Zeitraum: füllt die erste Lücke, sonst eine leere Zeile – bestehende Zeiträume bleiben unangetastet
   'add-pt': () => {
-    const pts = curPts().sort(byTime);
-    const last = pts.at(-1);
-    const t = last ? pad(Math.min(23, Math.floor(toMin(last.t) / 60) + 2)) + ':00' : '12:00';
-    pts.push({ t: pts.some((p) => p.t === t) ? '23:45' : t, c: last ? last.c : 20 });
+    const pts = curPts();
+    if (pts.some((p) => !complete(p))) { toast('Bitte zuerst den neuen Zeitraum ausfüllen'); return; }
+    const gap = rowSegs(pts).find((s) => s.kind === 'gap');
+    const before = gap && sortedPts(pts).filter((p) => bisMin(p.bis) <= gap.from).at(-1);
+    pts.push(gap
+      ? { von: hhmm(gap.from), bis: hhmm(gap.to), c: before?.c ?? 20 }
+      : { von: '', bis: '', c: pts.at(-1)?.c ?? 20 });
     syncGroup();
     render();
+    if (!gap) document.querySelector(`[data-field="pt-von"][data-i="${pts.length - 1}"]`)?.focus();
   },
 
   'del-pt': (el) => {
+    if (curPts().length <= 1) return; // der letzte Zeitraum bleibt
     curPts().splice(+el.dataset.i, 1);
     syncGroup();
     render();
@@ -1323,11 +1442,16 @@ async function onField(e) {
       render();
       break;
     }
-    case 'pt-time': {
-      if (!isTime(el.value)) return;
-      curPts()[+el.dataset.i].t = el.value;
+    case 'pt-von':
+    case 'pt-bis': {
+      // Manche Browser liefern Sekunden mit („07:00:00“) – nur Stunden und Minuten übernehmen
+      const v = el.value.slice(0, 5);
+      if (!isTime(v)) return; // unvollständige Eingabe beim Tippen
+      const p = curPts()[+el.dataset.i];
+      if (f === 'pt-von') p.von = v; else p.bis = v === '00:00' ? '24:00' : v;
       syncGroup();
       updateWeek();
+      updateIssues();
       updateSaveBar();
       break;
     }
@@ -1375,13 +1499,14 @@ async function onField(e) {
 document.addEventListener('input', onField);
 document.addEventListener('change', onField);
 
-// Beim Verlassen einer Uhrzeit neu sortieren (nicht währenddessen, damit der Picker nicht zuklappt)
+// Beim Verlassen einer Uhrzeit neu sortieren (nicht währenddessen, damit nichts unter dem Finger verrutscht)
+const isTimeField = (el) => ['pt-von', 'pt-bis'].includes(el?.dataset?.field);
 document.addEventListener('focusout', (e) => {
-  if (e.target.dataset?.field !== 'pt-time') return;
+  if (!isTimeField(e.target)) return;
   setTimeout(() => {
-    if (ui.view !== 'raum' || document.activeElement?.dataset?.field === 'pt-time') return;
-    const pts = room() && curPts();
-    if (pts && pts.some((p, i) => i && toMin(pts[i - 1].t) > toMin(p.t))) render();
+    if (ui.view !== 'raum' || !room() || isTimeField(document.activeElement)) return;
+    const pts = curPts();
+    if (!sameDay(pts, sortedPts(pts))) render();
   }, 300);
 });
 
