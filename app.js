@@ -8,6 +8,7 @@
 const STORAGE_KEY = 'heizplan.state.v1';
 const UNDO_KEY = 'heizplan.undo.v1';
 const HINT_KEY = 'heizplan.hint.dismissed';
+const BACKUP_KEY = 'heizplan.backup.v1';
 
 const DAYS = ['mo', 'di', 'mi', 'do', 'fr', 'sa', 'so'];
 const DAY_SHORT = { mo: 'Mo', di: 'Di', mi: 'Mi', do: 'Do', fr: 'Fr', sa: 'Sa', so: 'So' };
@@ -214,8 +215,10 @@ const ui = {
 let saveTimer = null;
 let persistAsked = false;
 
-function commit() {
+// zaehlt: false für reine Anzeige-Vorlieben (Exportformat usw.), die keine Sicherung brauchen
+function commit({ zaehlt = true } = {}) {
   state.updatedAt = new Date().toISOString();
+  if (zaehlt) noteChange();
   setSaveStatus('pending');
   clearTimeout(saveTimer);
   saveTimer = setTimeout(flush, 250);
@@ -240,6 +243,56 @@ async function requestPersist() {
   try {
     if (!(await navigator.storage.persisted())) await navigator.storage.persist();
   } catch { /* egal */ }
+}
+
+/* ---------- Sicherungs-Erinnerung ---------- */
+
+const BACKUP_TAGE = 14;       // erinnern, wenn die älteste ungesicherte Änderung so alt ist …
+const BACKUP_AENDERUNGEN = 10; // … oder schon so viele Änderungen ungesichert sind
+const BACKUP_SPAETER_TAGE = 7;
+const TAG_MS = 86_400_000;
+
+// Liegt bewusst nicht im state, damit es weder in Export noch Sicherung landet
+function loadBackupMeta() {
+  let m = null;
+  try { m = JSON.parse(localStorage.getItem(BACKUP_KEY)); } catch { /* egal */ }
+  if (m && typeof m === 'object') return { last: m.last || null, since: m.since || null, changes: +m.changes || 0, snooze: m.snooze || null };
+  // Noch nie gemerkt: vorhandene Daten gelten als ungesichert seit der letzten Änderung
+  return { last: null, since: state.raeume.length ? state.updatedAt || new Date().toISOString() : null, changes: 0, snooze: null };
+}
+let backupMeta = loadBackupMeta();
+
+function saveBackupMeta() {
+  try { localStorage.setItem(BACKUP_KEY, JSON.stringify(backupMeta)); } catch { /* egal */ }
+}
+
+function noteChange() {
+  backupMeta.since ??= new Date().toISOString();
+  backupMeta.changes++;
+  saveBackupMeta();
+}
+
+// Aktueller Stand ist gesichert (Sicherung abgelegt oder gerade aus einer Sicherung geladen)
+function markBackedUp(when = new Date().toISOString()) {
+  backupMeta = { last: when, since: null, changes: 0, snooze: null };
+  saveBackupMeta();
+}
+
+const backupPending = () => !!backupMeta.since && state.raeume.length > 0;
+
+function backupDue() {
+  if (!backupPending()) return false;
+  if (backupMeta.snooze && Date.now() < Date.parse(backupMeta.snooze)) return false;
+  return Date.now() - Date.parse(backupMeta.since) >= BACKUP_TAGE * TAG_MS || backupMeta.changes >= BACKUP_AENDERUNGEN;
+}
+
+const fmtDate = (iso) => new Date(iso).toLocaleDateString('de-DE', { day: 'numeric', month: 'numeric', year: 'numeric' });
+
+function backupStatusText() {
+  const n = backupMeta.changes;
+  const seit = n === 1 ? '1 Änderung' : `${n} Änderungen`;
+  if (!backupMeta.last) return backupPending() ? 'Noch keine Sicherung abgelegt.' : '';
+  return `Letzte Sicherung: ${fmtDate(backupMeta.last)}` + (backupPending() ? ` – seitdem ${n ? seit : 'geändert'}.` : ' – aktuell.');
 }
 
 function setSaveStatus(kind) {
@@ -794,6 +847,20 @@ function installHint() {
   </div>`;
 }
 
+function backupHint() {
+  if (!backupDue()) return '';
+  const text = backupMeta.last
+    ? `Deine letzte Sicherung ist vom ${fmtDate(backupMeta.last)}, seitdem gab es Änderungen.`
+    : 'Du hast noch keine Sicherung abgelegt.';
+  return `<div class="hint">
+    <p><strong>Sicherung:</strong> ${text} Die Daten liegen nur auf diesem Gerät – eine Sicherungsdatei schützt vor Verlust.</p>
+    <div class="hint-actions">
+      <button data-action="backup">Jetzt sichern</button>
+      <button data-action="snooze-backup">Später</button>
+    </div>
+  </div>`;
+}
+
 function viewRooms() {
   if (!state.raeume.length) {
     return installHint() + `<div class="empty">
@@ -820,7 +887,7 @@ function viewRooms() {
       ${r.notiz ? `<p class="muted small clamp">${esc(r.notiz)}</p>` : ''}
     </button>`;
   }).join('');
-  return installHint() + kpiHTML() + `<h1 class="title">Räume</h1>
+  return backupHint() + installHint() + kpiHTML() + `<h1 class="title">Räume</h1>
     <p class="muted small">Heute, ${DAY_LONG[DAYS[d]]}</p>
     <div class="list">${cards}</div>
     <button class="btn block" data-action="add-room">+ Raum hinzufügen</button>`;
@@ -993,6 +1060,7 @@ function viewSettings() {
         <button class="btn" data-action="backup">Sicherung speichern</button>
         <label class="btn">Sicherung laden<input type="file" accept="application/json,.json" data-field="restore" hidden></label>
       </div>
+      ${backupStatusText() ? `<p class="small">${backupStatusText()}</p>` : ''}
       <p class="muted small" id="persist-status"></p>
     </section>
 
@@ -1102,6 +1170,12 @@ const actions = {
   },
 
   'dismiss-hint': () => { try { localStorage.setItem(HINT_KEY, '1'); } catch { /* egal */ } render(); },
+
+  'snooze-backup': () => {
+    backupMeta.snooze = new Date(Date.now() + BACKUP_SPAETER_TAGE * TAG_MS).toISOString();
+    saveBackupMeta();
+    render();
+  },
 
   'add-room': (el) => {
     openRoom(makeRoom(el.dataset.name || 'Neuer Raum'), true);
@@ -1293,7 +1367,7 @@ const actions = {
 
   'format': (el) => {
     state.exportFormat = el.dataset.format;
-    commit();
+    commit({ zaehlt: false });
     render();
   },
 
@@ -1373,8 +1447,9 @@ const actions = {
     const name = `heizplan-sicherung-${new Date().toISOString().slice(0, 10)}.json`;
     const blob = new Blob([JSON.stringify({ app: 'heizplan', ...state }, null, 2)], { type: 'application/json' });
     const file = new File([blob], name, { type: 'application/json' });
+    const done = () => { markBackedUp(); render(); toast('Sicherung abgelegt'); };
     if (matchMedia('(pointer: coarse)').matches && navigator.canShare?.({ files: [file] })) {
-      try { await navigator.share({ files: [file], title: 'Heizplan-Sicherung' }); return; }
+      try { await navigator.share({ files: [file], title: 'Heizplan-Sicherung' }); done(); return; }
       catch (e) { if (e.name === 'AbortError') return; }
     }
     const a = document.createElement('a');
@@ -1384,13 +1459,15 @@ const actions = {
     a.click();
     a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    done();
   },
 
   'reset-all': () => {
     if (!confirm('Wirklich alle Räume und Einstellungen löschen?')) return;
     if (!confirm('Sicher? Das lässt sich nicht rückgängig machen.')) return;
     state = emptyState();
-    try { localStorage.removeItem(UNDO_KEY); } catch { /* egal */ }
+    try { localStorage.removeItem(UNDO_KEY); localStorage.removeItem(BACKUP_KEY); } catch { /* egal */ }
+    backupMeta = loadBackupMeta();
     flush();
     setView('raeume');
   },
@@ -1462,7 +1539,7 @@ async function onField(e) {
     case 'mit-prompt':
       if (!isChange) return;
       state.mitPrompt = el.checked;
-      commit();
+      commit({ zaehlt: false });
       document.getElementById('export-text').value = buildExportText();
       break;
     case 'import-text': ui.importText = el.value; break;
@@ -1484,6 +1561,7 @@ async function onField(e) {
         const when = data.updatedAt ? new Date(data.updatedAt).toLocaleString('de-DE') : 'unbekannt';
         if (!confirm(`Sicherung vom ${when} mit ${data.raeume.length} Räumen laden?\nDie aktuellen Daten werden ersetzt.`)) return;
         state = normalizeState(data);
+        markBackedUp(state.updatedAt || undefined);
         flush();
         setView('raeume');
         toast('Sicherung geladen');

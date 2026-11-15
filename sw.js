@@ -1,6 +1,6 @@
 // Bei jeder Änderung an den Dateien die Versionsnummer erhöhen,
 // damit installierte Apps den neuen Stand laden.
-const CACHE = 'heizplan-v17';
+const CACHE = 'heizplan-v18';
 const ASSETS = [
   './',
   './index.html',

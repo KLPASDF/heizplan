@@ -223,6 +223,8 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
 .hint { background: var(--warn-bg); color: var(--warn-ink); border-radius: var(--radius); padding: 12px 14px; margin-bottom: 16px; font-size: 14px; }
 .hint p { margin: 0 0 8px; }
 .hint button { background: none; border: 0; color: inherit; font-weight: 700; padding: 4px 0; cursor: pointer; text-decoration: underline; }
+.hint-actions { display: flex; gap: 20px; }
+.hint-actions button + button { font-weight: 400; }
 
 /* Import preview */
 .preview .room-head { margin-bottom: 6px; }
