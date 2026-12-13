@@ -14,6 +14,9 @@ KI kann wieder eingefügt und übernommen werden.
 - Export als YAML oder JSON, gleiche Tage werden zusammengefasst („Mo-Fr“)
 - Basis-Prompt (in den Einstellungen anpassbar), Kopieren oder Teilen
 - KI-Antwort einfügen → Codeblock wird erkannt → Vorschau → Übernehmen / Rückgängig
+- **Demo-Modus** („▶ Demo ansehen“ im leeren Zustand und in den Einstellungen, oder direkt per Link `…/?demo`):
+  Beispielhaus mit 6 Räumen, läuft nur im Arbeitsspeicher, echte Daten bleiben unangetastet.
+  Die Beispieldaten stehen in `demo-data.js` (gleiches Format wie der KI-Export).
 - Sicherung als JSON-Datei speichern und laden; Erinnerung, wenn Änderungen seit 14 Tagen oder 10 Speichervorgängen ungesichert sind („Später“ = 7 Tage Ruhe)
 
 ## Auf GitHub Pages veröffentlichen

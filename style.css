@@ -55,6 +55,7 @@ button, input, textarea, select { font: inherit; color: inherit; }
   background: color-mix(in srgb, var(--bg) 88%, transparent);
   backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--line);
+  flex-wrap: wrap; row-gap: 8px;
 }
 .brand { font-weight: 700; letter-spacing: .01em; display: flex; align-items: center; gap: 8px; }
 .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent); }
@@ -225,6 +226,29 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
 .hint button { background: none; border: 0; color: inherit; font-weight: 700; padding: 4px 0; cursor: pointer; text-decoration: underline; }
 .hint-actions { display: flex; gap: 20px; }
 .hint-actions button + button { font-weight: 400; }
+
+/* Demo-Modus */
+.demo-teaser {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  background: var(--card); border: 2px solid var(--accent); border-radius: var(--radius);
+  padding: 12px 14px; margin-bottom: 16px;
+}
+.demo-teaser > div { flex: 1 1 200px; }
+.demo-teaser p { margin: 2px 0 0; }
+.demo-btn { flex: 1 0 auto; background: var(--accent); color: var(--accent-ink); border-color: transparent; }
+.demo-banner {
+  flex: 0 0 calc(100% + 32px); display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  margin: 0 -16px -10px; padding: 7px 16px;
+  background: repeating-linear-gradient(135deg, var(--warn-bg) 0 14px, color-mix(in srgb, var(--warn-bg) 80%, var(--accent)) 14px 28px);
+  color: var(--warn-ink); border-top: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.demo-banner[hidden] { display: none; }
+.demo-banner > div { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
+.demo-banner strong { font-size: 14px; }
+.demo-banner span { font-size: 12px; }
+.demo-banner .btn { flex: none; min-height: 38px; padding: 0 12px; font-size: 14px; color: var(--ink); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+@media (max-width: 479px) { .demo-banner span { display: none; } } /* Handy: nur der Titel */
+.demo .appbar { border-bottom-color: color-mix(in srgb, var(--accent) 45%, transparent); }
 
 /* Import preview */
 .preview .room-head { margin-bottom: 6px; }

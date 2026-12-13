@@ -194,6 +194,29 @@ function load() {
 
 let state = load();
 
+/* ---------- Demo-Modus ----------
+   Die Demo läuft nur im Arbeitsspeicher: Solange sie aktiv ist, schreibt die App nichts in den localStorage.
+   Der echte Zustand wartet unverändert in realState und kommt mit „Demo beenden“ zurück. */
+
+let demo = null; // { realState, undo } während der Demo, sonst null
+const inDemo = () => demo !== null;
+
+// Demodaten (demo-data.js, im Exportformat) mit dem Import-Parser in den App-Zustand umwandeln
+function buildDemoState() {
+  const { rooms, warnings } = convertRooms(DEMO_DATEN.raeume);
+  if (warnings.length) console.warn('Demodaten:', warnings);
+  const days = (zp) => Object.fromEntries(DAYS.map((d) => [d, zp[d] ?? []]));
+  const raeume = rooms.map((r) => ({
+    name: r.name,
+    notiz: r.notiz ?? '',
+    gemeinsam: r.kind === 'gemeinsam',
+    thermostate: r.kind === 'gemeinsam'
+      ? (r.names ?? ['Thermostat 1']).map((name) => ({ name, zeitplan: days(r.zeitplan) }))
+      : r.thermos.map((t) => ({ name: t.name, zeitplan: days(t.zeitplan) })),
+  }));
+  return normalizeState({ haushalt: DEMO_DATEN.haushalt, raeume, updatedAt: null });
+}
+
 const ui = {
   view: 'raeume',
   draft: null,      // Arbeitskopie des geöffneten Raums – erst „Speichern“ übernimmt sie
@@ -218,6 +241,7 @@ let persistAsked = false;
 // zaehlt: false für reine Anzeige-Vorlieben (Exportformat usw.), die keine Sicherung brauchen
 function commit({ zaehlt = true } = {}) {
   state.updatedAt = new Date().toISOString();
+  if (inDemo()) { setSaveStatus(); return; } // Demo: nur im Arbeitsspeicher
   if (zaehlt) noteChange();
   setSaveStatus('pending');
   clearTimeout(saveTimer);
@@ -227,6 +251,7 @@ function commit({ zaehlt = true } = {}) {
 function flush() {
   clearTimeout(saveTimer);
   saveTimer = null;
+  if (inDemo()) return; // Demo-Daten nie in den echten Speicher
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     setSaveStatus('saved');
@@ -263,6 +288,7 @@ function loadBackupMeta() {
 let backupMeta = loadBackupMeta();
 
 function saveBackupMeta() {
+  if (inDemo()) return;
   try { localStorage.setItem(BACKUP_KEY, JSON.stringify(backupMeta)); } catch { /* egal */ }
 }
 
@@ -298,7 +324,8 @@ function backupStatusText() {
 function setSaveStatus(kind) {
   const el = document.getElementById('save-status');
   el.classList.toggle('error', kind === 'error');
-  if (kind === 'pending') el.textContent = 'Speichert …';
+  if (inDemo()) el.textContent = ''; // das Demo-Banner sagt schon alles
+  else if (kind === 'pending') el.textContent = 'Speichert …';
   else if (kind === 'error') el.textContent = 'Speichern fehlgeschlagen!';
   else if (state.updatedAt) {
     const d = new Date(state.updatedAt);
@@ -839,7 +866,7 @@ function updateIssues() {
 function installHint() {
   let dismissed = false;
   try { dismissed = localStorage.getItem(HINT_KEY) === '1'; } catch { /* egal */ }
-  if (isStandalone() || dismissed) return '';
+  if (isStandalone() || dismissed || inDemo()) return '';
   return `<div class="hint">
     <p><strong>Tipp:</strong> Auf dem iPhone über <em>Teilen → Zum Home-Bildschirm</em>, auf Android über <em>⋮ → App installieren</em> wird daraus eine App.</p>
     <p>Wichtig beim iPhone: Die App auf dem Home-Bildschirm hat einen eigenen Speicher. Trag die Daten am besten erst dort ein.</p>
@@ -848,7 +875,7 @@ function installHint() {
 }
 
 function backupHint() {
-  if (!backupDue()) return '';
+  if (inDemo() || !backupDue()) return '';
   const text = backupMeta.last
     ? `Deine letzte Sicherung ist vom ${fmtDate(backupMeta.last)}, seitdem gab es Änderungen.`
     : 'Du hast noch keine Sicherung abgelegt.';
@@ -863,7 +890,12 @@ function backupHint() {
 
 function viewRooms() {
   if (!state.raeume.length) {
-    return installHint() + `<div class="empty">
+    // Demo-Karte ganz oben, damit sie auch auf dem Handy ohne Scrollen sichtbar ist
+    return `<div class="demo-teaser">
+        <div><strong>Neu hier?</strong>
+          <p class="muted small">Schau dir ein Beispielhaus mit 6 Räumen an – mit Ersparnis und KI-Export. Nichts davon wird gespeichert.</p></div>
+        <button class="btn demo-btn" data-action="demo-start">▶ Demo ansehen</button>
+      </div>` + installHint() + `<div class="empty">
       <h2>Noch keine Räume</h2>
       <p class="muted">Leg deine Räume an, ordne ihnen ihre Thermostate zu und trag dort denselben Zeitplan ein wie am Thermostat.</p>
       <div class="chips">${ROOM_PRESETS.map((n) => `<button class="chip" data-action="add-room" data-name="${esc(n)}">+ ${esc(n)}</button>`).join('')}</div>
@@ -986,12 +1018,24 @@ function previewHTML() {
     <div class="row"><button class="btn primary" data-action="apply-import">Übernehmen</button><button class="btn ghost" data-action="cancel-import">Verwerfen</button></div>`;
 }
 
-function hasUndo() { try { return !!localStorage.getItem(UNDO_KEY); } catch { return false; } }
+// Stand vor dem letzten Import – in der Demo nur im Arbeitsspeicher
+function getUndo() {
+  if (inDemo()) return demo.undo;
+  try { return localStorage.getItem(UNDO_KEY); } catch { return null; }
+}
+function setUndo(v) {
+  if (inDemo()) { demo.undo = v; return; }
+  try { v == null ? localStorage.removeItem(UNDO_KEY) : localStorage.setItem(UNDO_KEY, v); } catch { /* egal */ }
+}
+const hasUndo = () => !!getUndo();
 
 function viewExport() {
   if (!state.raeume.length) {
     return `<h1 class="title">KI-Export</h1><p class="muted">Leg zuerst mindestens einen Raum an.</p>
-      <button class="btn primary" data-action="go" data-view="raeume">Zu den Räumen</button>`;
+      <div class="row">
+        <button class="btn primary" data-action="go" data-view="raeume">Zu den Räumen</button>
+        ${inDemo() ? '' : '<button class="btn" data-action="demo-start">▶ Demo ansehen</button>'}
+      </div>`;
   }
   const fmt = state.exportFormat;
   return `<h1 class="title">KI-Export</h1>
@@ -1053,6 +1097,12 @@ function viewSettings() {
       ${ui.sDraft.prompt != null ? '<button class="btn ghost" data-action="reset-prompt">Standard wiederherstellen</button>' : ''}
     </section>
 
+    ${inDemo() ? `
+    <section class="card">
+      <h2 class="sub">Sicherung &amp; Zurücksetzen</h2>
+      <p class="muted small">Im Demo-Modus nicht verfügbar. Deine eigenen Daten sind davon nicht betroffen.</p>
+      <button class="btn" data-action="demo-end">Demo beenden</button>
+    </section>` : `
     <section class="card">
       <h2 class="sub">Sicherung</h2>
       <p class="muted small">Gespeicherte Daten liegen nur auf diesem Gerät – nirgendwo sonst. Für Handywechsel oder falls die App gelöscht wird: ab und zu eine Sicherung ablegen.</p>
@@ -1065,10 +1115,16 @@ function viewSettings() {
     </section>
 
     <section class="card">
+      <h2 class="sub">Demo</h2>
+      <p class="muted small">Ein Beispielhaus mit 6 Räumen ansehen und ausprobieren. Deine eigenen Daten bleiben dabei unangetastet.</p>
+      <button class="btn ghost" data-action="demo-start">▶ Demo ansehen</button>
+    </section>
+
+    <section class="card">
       <h2 class="sub">Zurücksetzen</h2>
       <button class="btn danger" data-action="reset-all">Alle Daten löschen</button>
     </section>
-    <p class="muted small center">Zuletzt gespeichert: ${last}</p>
+    <p class="muted small center">Zuletzt gespeichert: ${last}</p>`}
     ${saveBarHTML('Ungespeicherte Änderungen', 'discard-settings', 'save-settings')}`;
 }
 
@@ -1080,6 +1136,8 @@ function render() {
   main.innerHTML = (views[ui.view] || viewRooms)();
   const tab = ui.view === 'raum' ? 'raeume' : ui.view;
   document.querySelectorAll('.tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  document.getElementById('demo-banner').hidden = !inDemo();
+  document.body.classList.toggle('demo', inDemo());
   if (ui.view === 'einstellungen') showPersistStatus();
   updateSaveBar();
 }
@@ -1152,6 +1210,35 @@ function openRoom(r, isNew = false) {
   window.scrollTo(0, 0);
 }
 
+function resetUi() {
+  Object.assign(ui, { draft: null, draftOrig: null, draftNew: false, sDraft: null, sOrig: null, copyOpen: false,
+    importText: '', importPreview: null, importError: null });
+}
+
+function startDemo() {
+  if (inDemo()) return;
+  if (saveTimer) flush(); // ausstehende echte Änderung noch sichern, bevor die Demo übernimmt
+  demo = { realState: state, undo: null };
+  state = buildDemoState();
+  resetUi();
+  setSaveStatus();
+  setView('raeume');
+}
+
+function endDemo() {
+  if (!inDemo()) return;
+  const inRoom = ui.view === 'raum' && history.state?.v === 'raum';
+  state = demo.realState; // exakt das Objekt von vorher – es wurde während der Demo nicht angefasst
+  demo = null;
+  resetUi();
+  // ?demo aus der Adresse nehmen, damit ein Neuladen nicht wieder in der Demo landet
+  if (location.search) history.replaceState(history.state, '', location.pathname + location.hash);
+  if (inRoom) history.back();
+  setSaveStatus('saved');
+  setView('raeume');
+  toast(state.raeume.length ? 'Demo beendet – deine Daten sind wieder da' : 'Demo beendet');
+}
+
 window.addEventListener('popstate', () => {
   if (ui.view !== 'raum') return;
   if (!confirmLeave()) { history.pushState({ v: 'raum' }, ''); return; }
@@ -1168,6 +1255,14 @@ const actions = {
     const sec = document.getElementById('kosten');
     sec?.scrollIntoView({ block: 'start', behavior: 'smooth' });
   },
+
+  'demo-start': () => {
+    if (!confirmLeave()) return; // z. B. ungespeicherte Einstellungen
+    startDemo();
+    toast('Demo gestartet – probier alles aus, nichts wird gespeichert');
+  },
+
+  'demo-end': () => endDemo(),
 
   'dismiss-hint': () => { try { localStorage.setItem(HINT_KEY, '1'); } catch { /* egal */ } render(); },
 
@@ -1403,7 +1498,7 @@ const actions = {
   },
 
   'apply-import': () => {
-    try { localStorage.setItem(UNDO_KEY, JSON.stringify(state.raeume)); } catch { /* egal */ }
+    setUndo(JSON.stringify(state.raeume));
     state.raeume = ui.importPreview.rooms;
     ui.importPreview = null;
     ui.importText = '';
@@ -1417,8 +1512,8 @@ const actions = {
   'undo-import': () => {
     if (!confirm('Zum Stand vor dem letzten Import zurückkehren?')) return;
     try {
-      state.raeume = normalizeRooms(JSON.parse(localStorage.getItem(UNDO_KEY)));
-      localStorage.removeItem(UNDO_KEY);
+      state.raeume = normalizeRooms(JSON.parse(getUndo()));
+      setUndo(null);
     } catch { toast('Rückgängig nicht möglich'); return; }
     commit();
     render();
@@ -1443,6 +1538,7 @@ const actions = {
   },
 
   'backup': async () => {
+    if (inDemo()) return;
     flush();
     const name = `heizplan-sicherung-${new Date().toISOString().slice(0, 10)}.json`;
     const blob = new Blob([JSON.stringify({ app: 'heizplan', ...state }, null, 2)], { type: 'application/json' });
@@ -1463,6 +1559,7 @@ const actions = {
   },
 
   'reset-all': () => {
+    if (inDemo()) return;
     if (!confirm('Wirklich alle Räume und Einstellungen löschen?')) return;
     if (!confirm('Sicher? Das lässt sich nicht rückgängig machen.')) return;
     state = emptyState();
@@ -1554,7 +1651,7 @@ async function onField(e) {
       break;
     }
     case 'restore': {
-      if (!isChange || !el.files?.[0]) return;
+      if (!isChange || !el.files?.[0] || inDemo()) return;
       try {
         const data = JSON.parse(await el.files[0].text());
         if (!data || !Array.isArray(data.raeume)) throw new Error();
@@ -1594,7 +1691,9 @@ setInterval(() => { if (ui.view === 'raeume' && document.visibilityState === 'vi
 /* ---------- Start ---------- */
 
 setSaveStatus('saved');
-render();
+// Link mit „?demo“ (z. B. …/heizplan/?demo) öffnet direkt die Demo
+if (new URLSearchParams(location.search).has('demo')) startDemo();
+else render();
 
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   navigator.serviceWorker.register('./sw.js').catch((e) => console.warn('Service Worker nicht registriert', e));
